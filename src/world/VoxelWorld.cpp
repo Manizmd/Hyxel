@@ -63,11 +63,6 @@ void VoxelWorld::generateChunk(Chunk& chunk) const {
                 chunk.blocks[static_cast<size_t>(indexInChunk(lx, y, lz))] = 1;
             }
 
-            if (((worldX * 31) ^ (worldZ * 17)) % 43 == 0 && ground + 3 < height_) {
-                chunk.blocks[static_cast<size_t>(indexInChunk(lx, ground + 1, lz))] = 1;
-                chunk.blocks[static_cast<size_t>(indexInChunk(lx, ground + 2, lz))] = 1;
-                chunk.blocks[static_cast<size_t>(indexInChunk(lx, ground + 3, lz))] = 1;
-            }
         }
     }
 }
@@ -90,6 +85,11 @@ VoxelWorld::Chunk& VoxelWorld::ensureChunk(int cx, int cz) const {
 
 void VoxelWorld::generateTerrain() {
     chunks_.clear();
+    streamCenterInitialized_ = false;
+}
+
+void VoxelWorld::setLoadRadiusChunks(int radius) {
+    loadRadiusChunks_ = std::max(1, radius);
     streamCenterInitialized_ = false;
 }
 

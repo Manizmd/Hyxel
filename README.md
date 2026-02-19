@@ -20,8 +20,13 @@ cmake --build build -j
 
 - Menus:
   - Left click: button select
-  - Main menu: `Play`, `Quit`
+  - Main menu: `Play`, `Settings`, `Quit`
   - Play menu: `Single Player`, `Host`, `Join`, `Back`
+  - Host menu: set port, then `Start Host`
+  - Join menu: set IP + port (LAN/router/localhost), then `Connect`
+  - Settings menu:
+    - render distance `-` / `+` (range `1..24`)
+    - world is rendered in low-detail RAM mode for performance
 - In game:
   - `WASD`: move
   - `Mouse`: look around
@@ -31,3 +36,4 @@ cmake --build build -j
   - `F11` or `Alt+Enter`: toggle fullscreen
   - `Esc`: back to menu
   - FPS is shown top-right on screen
+  - Remote player is shown as a red box when connected

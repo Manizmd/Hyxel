@@ -181,4 +181,32 @@ const std::string& NetworkSession::status() const {
     return status_;
 }
 
+int NetworkSession::sendData(const void* data, std::size_t len) const {
+    if (peerSocket_ < 0 || !data || len == 0) {
+        return -1;
+    }
+    const ssize_t sent = send(peerSocket_, data, len, MSG_NOSIGNAL);
+    if (sent < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    return static_cast<int>(sent);
+}
+
+int NetworkSession::recvData(void* data, std::size_t len) const {
+    if (peerSocket_ < 0 || !data || len == 0) {
+        return -1;
+    }
+    const ssize_t recvd = recv(peerSocket_, data, len, 0);
+    if (recvd < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    return static_cast<int>(recvd);
+}
+
 } // namespace hyxel

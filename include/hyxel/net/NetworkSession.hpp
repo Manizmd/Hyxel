@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -20,6 +21,8 @@ class NetworkSession {
     bool isJoining() const;
     bool isActive() const;
     const std::string& status() const;
+    int sendData(const void* data, std::size_t len) const;
+    int recvData(void* data, std::size_t len) const;
 
   private:
     enum class State {

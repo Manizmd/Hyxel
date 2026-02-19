@@ -1,8 +1,10 @@
 #pragma once
 
 #include <SDL2/SDL.h>
+#include <string>
 
 #include "hyxel/game/Player.hpp"
+#include "hyxel/net/NetworkSession.hpp"
 #include "hyxel/render/ChunkMeshRenderer.hpp"
 #include "hyxel/world/VoxelWorld.hpp"
 
@@ -20,6 +22,9 @@ class Game {
     enum class Scene {
         MainMenu,
         PlayMenu,
+        SettingsMenu,
+        HostMenu,
+        JoinMenu,
         InGame,
     };
 
@@ -37,17 +42,33 @@ class Game {
         const char* label;
     };
 
+    enum class InputField {
+        None,
+        HostPort,
+        JoinIp,
+        JoinPort,
+    };
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
     VoxelWorld world_;
     ChunkMeshRenderer renderer_;
     Player player_;
+    Player remotePlayer_;
+    NetworkSession network_;
 
     bool running_ = true;
     bool isFullscreen_ = false;
     Scene scene_ = Scene::MainMenu;
     PlayMode mode_ = PlayMode::SinglePlayer;
+    int renderDistanceChunks_ = 4;
+    InputField activeInput_ = InputField::None;
+    std::string hostPortInput_ = "25565";
+    std::string joinIpInput_ = "127.0.0.1";
+    std::string joinPortInput_ = "25565";
+    std::string hostStatus_ = "OFFLINE";
+    std::string joinStatus_ = "OFFLINE";
 
     float verticalVelocity_ = 0.0f;
     bool isGrounded_ = false;
@@ -57,6 +78,10 @@ class Game {
     int fpsFrames_ = 0;
     int displayedFps_ = 0;
     bool leftMouseWasDown_ = false;
+    bool remoteVisible_ = false;
+    uint32_t lastRemoteUpdateTicks_ = 0;
+    Vec3 lastSafePosition_{0.0f, 0.0f, 0.0f};
+    bool hasLastSafePosition_ = false;
 
     void processInput(float dt);
     void update(float dt);
@@ -64,11 +89,18 @@ class Game {
     void cleanup();
     void toggleFullscreen();
     void startGame(PlayMode mode);
+    void applyRenderDistanceSetting();
     void setMouseCaptured(bool captured);
+    void setTextInputActive(bool active);
+    uint16_t parsePortOrDefault(const std::string& text, uint16_t fallback) const;
 
     void renderMainMenu(int w, int h);
     void renderPlayMenu(int w, int h);
+    void renderSettingsMenu(int w, int h);
+    void renderHostMenu(int w, int h);
+    void renderJoinMenu(int w, int h);
     void renderHud(int w, int h);
+    void renderRemotePlayer(const Player& camera, int w, int h) const;
     void renderButton(const Button& button, bool hovered) const;
     bool isButtonHovered(const Button& button) const;
     bool isPointInButton(int x, int y, const Button& button) const;
@@ -76,11 +108,14 @@ class Game {
     void begin2D(int w, int h) const;
     void end2D() const;
     const char* modeLabel() const;
+    void syncMultiplayer();
 
     float currentPlayerHeight() const;
     float currentEyeHeight() const;
     bool isSolidAtWorld(const Vec3& worldPos) const;
     bool collidesAt(const Vec3& feetPos, float playerHeight) const;
+    bool hasGroundContact(const Vec3& feetPos) const;
+    bool hasJumpHeadroom(const Vec3& feetPos, float playerHeight) const;
     bool hasStandingRoom(const Vec3& feetPos) const;
     Vec3 findSpawnPosition() const;
 };

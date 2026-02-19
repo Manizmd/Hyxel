@@ -15,6 +15,8 @@ class VoxelWorld {
 
     void generateTerrain();
     void updateStreaming(const Vec3& playerPosition, float voxelSize);
+    void setLoadRadiusChunks(int radius);
+    int loadRadiusChunks() const { return loadRadiusChunks_; }
     bool isSolid(int x, int y, int z) const;
     int width() const { return width_; }
     int height() const { return height_; }

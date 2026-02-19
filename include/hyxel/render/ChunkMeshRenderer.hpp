@@ -25,14 +25,21 @@ class ChunkMeshRenderer {
         int cz = 0;
         std::vector<Vertex> vertices;
         std::vector<uint32_t> indices;
+        std::vector<Vertex> lodVertices;
+        std::vector<uint32_t> lodIndices;
     };
 
     explicit ChunkMeshRenderer(float voxelSize);
+    void setRenderDistance(float distance);
+    void setGpuChunkRendering(bool enabled) { gpuChunkRendering_ = enabled; }
+    bool gpuChunkRendering() const { return gpuChunkRendering_; }
 
     void syncAndRender(const VoxelWorld& world, const Player& camera, int screenWidth, int screenHeight);
 
   private:
     float voxelSize_;
+    float renderDistance_ = 70.0f;
+    bool gpuChunkRendering_ = true;
     std::unordered_map<int64_t, Mesh> meshes_;
 
     int64_t keyFor(int cx, int cz) const;

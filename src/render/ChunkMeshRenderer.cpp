@@ -36,6 +36,10 @@ float grassJitter(int x, int z) {
 
 ChunkMeshRenderer::ChunkMeshRenderer(float voxelSize) : voxelSize_(voxelSize) {}
 
+void ChunkMeshRenderer::setRenderDistance(float distance) {
+    renderDistance_ = std::max(10.0f, distance);
+}
+
 int64_t ChunkMeshRenderer::keyFor(int cx, int cz) const {
     return (static_cast<int64_t>(cx) << 32) ^ static_cast<uint32_t>(cz);
 }
@@ -61,6 +65,8 @@ void ChunkMeshRenderer::setPerspective(float fovYRadians, float aspect, float ne
 void ChunkMeshRenderer::buildMesh(const VoxelWorld& world, int cx, int cz, Mesh& outMesh) const {
     outMesh.vertices.clear();
     outMesh.indices.clear();
+    outMesh.lodVertices.clear();
+    outMesh.lodIndices.clear();
 
     const int chunkSize = world.chunkSize();
 
@@ -133,6 +139,100 @@ void ChunkMeshRenderer::buildMesh(const VoxelWorld& world, int cx, int cz, Mesh&
             }
         }
     }
+
+    // Low detail far mesh: coarse 3D voxel occupancy (2x2x2 cells).
+    constexpr int kLodStep = 2;
+    const int lodW = (chunkSize + kLodStep - 1) / kLodStep;
+    const int lodH = (world.height() + kLodStep - 1) / kLodStep;
+    auto lodSolidAt = [&](int lx, int ly, int lz) -> bool {
+        if (lx < 0 || ly < 0 || lz < 0 || lx >= lodW || ly >= lodH || lz >= lodW) {
+            return false;
+        }
+
+        const int baseWx = cx * chunkSize + lx * kLodStep;
+        const int baseWy = ly * kLodStep;
+        const int baseWz = cz * chunkSize + lz * kLodStep;
+        for (int dz = 0; dz < kLodStep; ++dz) {
+            for (int dy = 0; dy < kLodStep; ++dy) {
+                for (int dx = 0; dx < kLodStep; ++dx) {
+                    if (world.isSolid(baseWx + dx, baseWy + dy, baseWz + dz)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    for (int lz = 0; lz < lodW; ++lz) {
+        for (int lx = 0; lx < lodW; ++lx) {
+            for (int ly = 0; ly < lodH; ++ly) {
+                if (!lodSolidAt(lx, ly, lz)) {
+                    continue;
+                }
+
+                const int wx = cx * chunkSize + lx * kLodStep;
+                const int wy = ly * kLodStep;
+                const int wz = cz * chunkSize + lz * kLodStep;
+                const float x0 = static_cast<float>(wx) * voxelSize_;
+                const float x1 = static_cast<float>(wx + kLodStep) * voxelSize_;
+                const float y0 = static_cast<float>(wy) * voxelSize_;
+                const float y1 = static_cast<float>(wy + kLodStep) * voxelSize_;
+                const float z0 = static_cast<float>(wz) * voxelSize_;
+                const float z1 = static_cast<float>(wz + kLodStep) * voxelSize_;
+
+                const float jitter = grassJitter(wx, wz);
+                const float topR = std::clamp(0.40f + jitter * 0.06f, 0.25f, 0.60f);
+                const float topG = std::clamp(0.64f + jitter * 0.08f, 0.45f, 0.90f);
+                const float topB = std::clamp(0.36f + jitter * 0.05f, 0.20f, 0.55f);
+                const float sideR = 0.31f, sideG = 0.49f, sideB = 0.29f;
+                const float darkR = 0.23f, darkG = 0.35f, darkB = 0.21f;
+
+                if (!lodSolidAt(lx + 1, ly, lz)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x1, y0, z0, sideR, sideG, sideB},
+                               {x1, y1, z0, sideR, sideG, sideB},
+                               {x1, y1, z1, sideR, sideG, sideB},
+                               {x1, y0, z1, sideR, sideG, sideB});
+                }
+                if (!lodSolidAt(lx - 1, ly, lz)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x0, y0, z1, sideR, sideG, sideB},
+                               {x0, y1, z1, sideR, sideG, sideB},
+                               {x0, y1, z0, sideR, sideG, sideB},
+                               {x0, y0, z0, sideR, sideG, sideB});
+                }
+                if (!lodSolidAt(lx, ly + 1, lz)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x0, y1, z0, topR, topG, topB},
+                               {x0, y1, z1, topR, topG, topB},
+                               {x1, y1, z1, topR, topG, topB},
+                               {x1, y1, z0, topR, topG, topB});
+                }
+                if (!lodSolidAt(lx, ly - 1, lz)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x0, y0, z1, darkR, darkG, darkB},
+                               {x0, y0, z0, darkR, darkG, darkB},
+                               {x1, y0, z0, darkR, darkG, darkB},
+                               {x1, y0, z1, darkR, darkG, darkB});
+                }
+                if (!lodSolidAt(lx, ly, lz + 1)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x1, y0, z1, sideR, sideG, sideB},
+                               {x1, y1, z1, sideR, sideG, sideB},
+                               {x0, y1, z1, sideR, sideG, sideB},
+                               {x0, y0, z1, sideR, sideG, sideB});
+                }
+                if (!lodSolidAt(lx, ly, lz - 1)) {
+                    appendQuad(outMesh.lodVertices, outMesh.lodIndices,
+                               {x0, y0, z0, sideR, sideG, sideB},
+                               {x0, y1, z0, sideR, sideG, sideB},
+                               {x1, y1, z0, sideR, sideG, sideB},
+                               {x1, y0, z0, sideR, sideG, sideB});
+                }
+            }
+        }
+    }
 }
 
 void ChunkMeshRenderer::syncMeshes(const VoxelWorld& world) {
@@ -186,25 +286,42 @@ void ChunkMeshRenderer::syncAndRender(const VoxelWorld& world, const Player& cam
     glEnableClientState(GL_COLOR_ARRAY);
 
     const float chunkWorldSize = static_cast<float>(world.chunkSize()) * voxelSize_;
-    const float cullDistance = 70.0f;
+    const float cullDistance = renderDistance_;
+
+    const float lodStartDistance = renderDistance_ * 0.58f;
+    const float lodStartSq = lodStartDistance * lodStartDistance;
+    const float cpuModeCullDistance = renderDistance_ * 0.75f;
+    const float cpuModeCullSq = cpuModeCullDistance * cpuModeCullDistance;
 
     for (const auto& it : meshes_) {
         const Mesh& mesh = it.second;
-        if (mesh.indices.empty()) {
-            continue;
-        }
-
         const float centerX = (static_cast<float>(mesh.cx) + 0.5f) * chunkWorldSize;
         const float centerZ = (static_cast<float>(mesh.cz) + 0.5f) * chunkWorldSize;
         const float dx = centerX - camera.position.x;
         const float dz = centerZ - camera.position.z;
-        if ((dx * dx + dz * dz) > (cullDistance * cullDistance)) {
+        const float distSq = dx * dx + dz * dz;
+        if (distSq > (cullDistance * cullDistance)) {
             continue;
         }
 
-        glVertexPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.vertices[0].x);
-        glColorPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.vertices[0].r);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()), GL_UNSIGNED_INT, mesh.indices.data());
+        const bool forceLodOnly = !gpuChunkRendering_;
+        if (forceLodOnly && distSq > cpuModeCullSq) {
+            continue;
+        }
+
+        const bool useLod = forceLodOnly || (distSq > lodStartSq && !mesh.lodIndices.empty());
+        if (useLod) {
+            if (mesh.lodIndices.empty()) {
+                continue;
+            }
+            glVertexPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.lodVertices[0].x);
+            glColorPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.lodVertices[0].r);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.lodIndices.size()), GL_UNSIGNED_INT, mesh.lodIndices.data());
+        } else if (!mesh.indices.empty()) {
+            glVertexPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.vertices[0].x);
+            glColorPointer(3, GL_FLOAT, sizeof(Vertex), &mesh.vertices[0].r);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()), GL_UNSIGNED_INT, mesh.indices.data());
+        }
     }
 
     glDisableClientState(GL_COLOR_ARRAY);
