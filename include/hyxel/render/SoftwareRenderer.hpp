@@ -9,7 +9,7 @@ namespace hyxel {
 
 class SoftwareRenderer {
   public:
-    SoftwareRenderer(SDL_Renderer* renderer, int renderWidth, int renderHeight);
+    SoftwareRenderer(SDL_Renderer* renderer, int renderWidth, int renderHeight, float voxelSize);
 
     void render(const VoxelWorld& world, const Player& player);
 
@@ -18,6 +18,7 @@ class SoftwareRenderer {
     int renderWidth_;
     int renderHeight_;
     float fovY_;
+    float voxelSize_;
 
     bool castRay(const VoxelWorld& world, const Vec3& origin, const Vec3& direction, float maxDistance,
                  float& outDistance, Vec3& outNormal) const;

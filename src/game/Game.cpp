@@ -11,6 +11,18 @@ namespace {
 
 constexpr int kLogicalWidth = 320;
 constexpr int kLogicalHeight = 180;
+constexpr float kBlockSize = 0.08f;
+constexpr float kPlayerRadius = 0.18f;
+constexpr float kStandHeight = 1.45f;
+constexpr float kCrouchHeight = 0.95f;
+constexpr float kStandEyeHeight = 1.30f;
+constexpr float kCrouchEyeHeight = 0.80f;
+constexpr float kMoveSpeed = 3.8f;
+constexpr float kCrouchMoveSpeed = 2.2f;
+constexpr float kJumpSpeed = 5.4f;
+constexpr float kGravity = 16.5f;
+constexpr float kMaxFallSpeed = 19.0f;
+constexpr float kStepHeight = 0.42f;
 
 std::array<uint8_t, 7> glyphFor(char c) {
     switch (static_cast<unsigned char>(std::toupper(c))) {
@@ -60,7 +72,7 @@ std::array<uint8_t, 7> glyphFor(char c) {
 
 } // namespace
 
-Game::Game() : world_(32, 16, 32) {}
+Game::Game() : world_(64, 48, 64) {}
 
 Game::~Game() {
     cleanup();
@@ -89,7 +101,7 @@ bool Game::initialize() {
     SDL_RenderSetLogicalSize(renderer_, kLogicalWidth, kLogicalHeight);
 
     world_.generateTerrain();
-    softwareRenderer_ = std::make_unique<SoftwareRenderer>(renderer_, kLogicalWidth, kLogicalHeight);
+    softwareRenderer_ = std::make_unique<SoftwareRenderer>(renderer_, kLogicalWidth, kLogicalHeight, kBlockSize);
 
     hostStatus_ = "OFFLINE";
     joinStatus_ = "OFFLINE";
@@ -178,37 +190,69 @@ void Game::processInput(float dt) {
 
 void Game::processGameInput(float dt) {
     const Uint8* keys = SDL_GetKeyboardState(nullptr);
-    const float moveSpeed = 6.0f;
+    const bool crouchHeld = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C];
+    if (crouchHeld) {
+        isCrouching_ = true;
+    } else if (isCrouching_ && hasStandingRoom(player_.position)) {
+        isCrouching_ = false;
+    }
+
+    const float moveSpeed = isCrouching_ ? kCrouchMoveSpeed : kMoveSpeed;
 
     const Vec3 forward = {std::sin(player_.yaw), 0.0f, std::cos(player_.yaw)};
     const Vec3 right = {-forward.z, 0.0f, forward.x};
 
-    Vec3 velocity{0.0f, 0.0f, 0.0f};
+    Vec3 moveDir{0.0f, 0.0f, 0.0f};
     if (keys[SDL_SCANCODE_W]) {
-        velocity += forward;
+        moveDir += forward;
     }
     if (keys[SDL_SCANCODE_S]) {
-        velocity += forward * -1.0f;
+        moveDir += forward * -1.0f;
     }
     if (keys[SDL_SCANCODE_D]) {
-        velocity += right;
+        moveDir += right;
     }
     if (keys[SDL_SCANCODE_A]) {
-        velocity += right * -1.0f;
-    }
-    if (keys[SDL_SCANCODE_SPACE]) {
-        velocity.y += 1.0f;
-    }
-    if (keys[SDL_SCANCODE_LCTRL]) {
-        velocity.y -= 1.0f;
+        moveDir += right * -1.0f;
     }
 
-    const float speedSq = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z;
+    const bool jumpDown = keys[SDL_SCANCODE_SPACE];
+    if (jumpDown && isGrounded_) {
+        verticalVelocity_ = kJumpSpeed;
+        isGrounded_ = false;
+    }
+
+    const float speedSq = moveDir.x * moveDir.x + moveDir.z * moveDir.z;
     if (speedSq > 0.0001f) {
-        velocity = normalize(velocity) * (moveSpeed * dt);
-        const Vec3 next = player_.position + velocity;
-        if (!world_.isSolid(static_cast<int>(next.x), static_cast<int>(next.y), static_cast<int>(next.z))) {
-            player_.position = next;
+        const Vec3 velocity = normalize(moveDir) * (moveSpeed * dt);
+        const float playerHeight = currentPlayerHeight();
+
+        Vec3 tryX = player_.position;
+        tryX.x += velocity.x;
+        if (!collidesAt(tryX, playerHeight)) {
+            player_.position.x = tryX.x;
+        } else {
+            Vec3 stepX = tryX;
+            stepX.y += kStepHeight;
+            if (!collidesAt(stepX, playerHeight)) {
+                player_.position = stepX;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = true;
+            }
+        }
+
+        Vec3 tryZ = player_.position;
+        tryZ.z += velocity.z;
+        if (!collidesAt(tryZ, playerHeight)) {
+            player_.position.z = tryZ.z;
+        } else {
+            Vec3 stepZ = tryZ;
+            stepZ.y += kStepHeight;
+            if (!collidesAt(stepZ, playerHeight)) {
+                player_.position = stepZ;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = true;
+            }
         }
     }
 }
@@ -430,6 +474,12 @@ void Game::processMenuText(const SDL_Event& event) {
 void Game::startGame(PlayMode mode) {
     mode_ = mode;
     player_ = Player{};
+    player_.position = findSpawnPosition();
+    lastSafePosition_ = player_.position;
+    hasLastSafePosition_ = true;
+    verticalVelocity_ = 0.0f;
+    isGrounded_ = false;
+    isCrouching_ = false;
     world_.generateTerrain();
     scene_ = Scene::InGame;
     activeInput_ = InputField::None;
@@ -454,9 +504,116 @@ void Game::update(float dt) {
         return;
     }
 
-    player_.position.x = std::clamp(player_.position.x, 1.0f, static_cast<float>(world_.width() - 2));
-    player_.position.y = std::clamp(player_.position.y, 2.0f, static_cast<float>(world_.height() - 2));
-    player_.position.z = std::clamp(player_.position.z, 1.0f, static_cast<float>(world_.depth() - 2));
+    verticalVelocity_ = std::max(verticalVelocity_ - (kGravity * dt), -kMaxFallSpeed);
+
+    Vec3 target = player_.position;
+    target.y += verticalVelocity_ * dt;
+    const float playerHeight = currentPlayerHeight();
+    if (!collidesAt(target, playerHeight)) {
+        player_.position.y = target.y;
+        isGrounded_ = false;
+    } else {
+        const float direction = verticalVelocity_ > 0.0f ? 1.0f : -1.0f;
+        float lo = player_.position.y;
+        float hi = target.y;
+        for (int i = 0; i < 8; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            Vec3 probe = player_.position;
+            probe.y = mid;
+            if (collidesAt(probe, playerHeight)) {
+                if (direction > 0.0f) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            } else {
+                if (direction > 0.0f) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        player_.position.y = (direction > 0.0f) ? lo : hi;
+        if (verticalVelocity_ < 0.0f) {
+            isGrounded_ = true;
+        }
+        verticalVelocity_ = 0.0f;
+    }
+
+    Vec3 groundProbe = player_.position;
+    groundProbe.y -= (kBlockSize * 0.3f);
+    if (collidesAt(groundProbe, playerHeight)) {
+        isGrounded_ = true;
+    }
+
+    const float minX = kPlayerRadius;
+    const float minY = 0.05f;
+    const float minZ = kPlayerRadius;
+    const float maxX = std::max(minX, static_cast<float>(world_.width()) * kBlockSize - kPlayerRadius);
+    const float maxY = std::max(minY, static_cast<float>(world_.height()) * kBlockSize - playerHeight);
+    const float maxZ = std::max(minZ, static_cast<float>(world_.depth()) * kBlockSize - kPlayerRadius);
+    player_.position.x = std::clamp(player_.position.x, minX, maxX);
+    player_.position.y = std::clamp(player_.position.y, minY, maxY);
+    player_.position.z = std::clamp(player_.position.z, minZ, maxZ);
+
+    if (!collidesAt(player_.position, playerHeight)) {
+        lastSafePosition_ = player_.position;
+        hasLastSafePosition_ = true;
+    }
+
+    if (collidesAt(player_.position, playerHeight)) {
+        bool resolved = false;
+
+        // Try to resolve tiny overlaps locally before falling back to respawn.
+        for (int i = 0; i < 12; ++i) {
+            Vec3 candidate = player_.position;
+            candidate.y += (kBlockSize * 0.35f);
+            if (!collidesAt(candidate, playerHeight)) {
+                player_.position = candidate;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = true;
+                resolved = true;
+                break;
+            }
+        }
+
+        if (!resolved) {
+            const float step = kBlockSize * 0.4f;
+            const std::array<Vec3, 8> offsets = {
+                Vec3{ step, 0.0f, 0.0f}, Vec3{-step, 0.0f, 0.0f},
+                Vec3{0.0f, 0.0f,  step}, Vec3{0.0f, 0.0f, -step},
+                Vec3{ step, 0.0f,  step}, Vec3{-step, 0.0f,  step},
+                Vec3{ step, 0.0f, -step}, Vec3{-step, 0.0f, -step},
+            };
+            for (const Vec3& offset : offsets) {
+                Vec3 candidate = player_.position + offset;
+                if (!collidesAt(candidate, playerHeight)) {
+                    player_.position = candidate;
+                    verticalVelocity_ = 0.0f;
+                    resolved = true;
+                    break;
+                }
+            }
+        }
+
+        if (!resolved) {
+            if (hasLastSafePosition_) {
+                player_.position = lastSafePosition_;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = false;
+            } else {
+                player_.position = findSpawnPosition();
+                lastSafePosition_ = player_.position;
+                hasLastSafePosition_ = true;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = false;
+            }
+        }
+    } else {
+        lastSafePosition_ = player_.position;
+        hasLastSafePosition_ = true;
+    }
 }
 
 void Game::render() {
@@ -551,7 +708,9 @@ void Game::renderGame() {
     SDL_SetRenderDrawColor(renderer_, 8, 12, 22, 255);
     SDL_RenderClear(renderer_);
 
-    softwareRenderer_->render(world_, player_);
+    Player cameraPlayer = player_;
+    cameraPlayer.position.y += currentEyeHeight();
+    softwareRenderer_->render(world_, cameraPlayer);
 
     SDL_Rect crosshairH{kLogicalWidth / 2 - 3, kLogicalHeight / 2, 7, 1};
     SDL_Rect crosshairV{kLogicalWidth / 2, kLogicalHeight / 2 - 3, 1, 7};
@@ -560,6 +719,8 @@ void Game::renderGame() {
     SDL_RenderFillRect(renderer_, &crosshairV);
 
     drawText(5, 5, modeLabel(), {235, 240, 245, 255}, 1);
+    drawText(5, 12, isCrouching_ ? "STANCE: CROUCH" : "STANCE: STAND", {210, 224, 236, 255}, 1);
+    drawText(5, 19, isGrounded_ ? "GROUND: YES" : "GROUND: NO", {210, 224, 236, 255}, 1);
 }
 
 void Game::setMouseCaptured(bool captured) {
@@ -607,6 +768,81 @@ uint16_t Game::parsePortOrDefault(const std::string& text, uint16_t fallback) co
         return fallback;
     }
     return static_cast<uint16_t>(value);
+}
+
+float Game::currentPlayerHeight() const {
+    return isCrouching_ ? kCrouchHeight : kStandHeight;
+}
+
+float Game::currentEyeHeight() const {
+    return isCrouching_ ? kCrouchEyeHeight : kStandEyeHeight;
+}
+
+bool Game::isSolidAtWorld(const Vec3& worldPos) const {
+    const float invBlockSize = 1.0f / kBlockSize;
+    const int vx = static_cast<int>(std::floor(worldPos.x * invBlockSize));
+    const int vy = static_cast<int>(std::floor(worldPos.y * invBlockSize));
+    const int vz = static_cast<int>(std::floor(worldPos.z * invBlockSize));
+    return world_.isSolid(vx, vy, vz);
+}
+
+bool Game::collidesAt(const Vec3& feetPos, float playerHeight) const {
+    constexpr float kEpsilon = 0.001f;
+    const float minX = feetPos.x - kPlayerRadius;
+    const float maxX = feetPos.x + kPlayerRadius - kEpsilon;
+    const float minY = feetPos.y + kEpsilon;
+    const float maxY = feetPos.y + playerHeight - kEpsilon;
+    const float minZ = feetPos.z - kPlayerRadius;
+    const float maxZ = feetPos.z + kPlayerRadius - kEpsilon;
+
+    const float invBlockSize = 1.0f / kBlockSize;
+    const int voxelMinX = static_cast<int>(std::floor(minX * invBlockSize));
+    const int voxelMaxX = static_cast<int>(std::floor(maxX * invBlockSize));
+    const int voxelMinY = static_cast<int>(std::floor(minY * invBlockSize));
+    const int voxelMaxY = static_cast<int>(std::floor(maxY * invBlockSize));
+    const int voxelMinZ = static_cast<int>(std::floor(minZ * invBlockSize));
+    const int voxelMaxZ = static_cast<int>(std::floor(maxZ * invBlockSize));
+
+    for (int vz = voxelMinZ; vz <= voxelMaxZ; ++vz) {
+        for (int vy = voxelMinY; vy <= voxelMaxY; ++vy) {
+            for (int vx = voxelMinX; vx <= voxelMaxX; ++vx) {
+                if (world_.isSolid(vx, vy, vz)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool Game::hasStandingRoom(const Vec3& feetPos) const {
+    return !collidesAt(feetPos, kStandHeight);
+}
+
+Vec3 Game::findSpawnPosition() const {
+    const float centerX = static_cast<float>(world_.width()) * kBlockSize * 0.5f;
+    const float centerZ = static_cast<float>(world_.depth()) * kBlockSize * 0.5f;
+    const float topY = static_cast<float>(world_.height()) * kBlockSize - kStandHeight - 0.1f;
+    const float bottomY = 0.1f;
+
+    for (int ring = 0; ring <= 6; ++ring) {
+        for (int dz = -ring; dz <= ring; ++dz) {
+            for (int dx = -ring; dx <= ring; ++dx) {
+                const float x = centerX + static_cast<float>(dx) * kBlockSize;
+                const float z = centerZ + static_cast<float>(dz) * kBlockSize;
+
+                for (float y = topY; y >= bottomY; y -= 0.1f) {
+                    const Vec3 feet{x, y, z};
+                    const Vec3 below{x, y - 0.06f, z};
+                    if (!collidesAt(feet, kStandHeight) && isSolidAtWorld(below)) {
+                        return feet;
+                    }
+                }
+            }
+        }
+    }
+
+    return {centerX, topY, centerZ};
 }
 
 bool Game::windowPointInLogicalRect(int windowX, int windowY, const SDL_Rect& logicalRect) const {

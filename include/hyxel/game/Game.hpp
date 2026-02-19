@@ -66,6 +66,11 @@ class Game {
     std::string joinPortInput_ = "25565";
     std::string hostStatus_ = "OFFLINE";
     std::string joinStatus_ = "OFFLINE";
+    float verticalVelocity_ = 0.0f;
+    bool isGrounded_ = false;
+    bool isCrouching_ = false;
+    Vec3 lastSafePosition_{8.0f, 8.0f, 8.0f};
+    bool hasLastSafePosition_ = false;
 
     void processInput(float dt);
     void processGameInput(float dt);
@@ -86,6 +91,12 @@ class Game {
     void setTextInputActive(bool active);
     void toggleFullscreen();
     uint16_t parsePortOrDefault(const std::string& text, uint16_t fallback) const;
+    float currentPlayerHeight() const;
+    float currentEyeHeight() const;
+    bool isSolidAtWorld(const Vec3& worldPos) const;
+    bool collidesAt(const Vec3& feetPos, float playerHeight) const;
+    bool hasStandingRoom(const Vec3& feetPos) const;
+    Vec3 findSpawnPosition() const;
 
     bool pointInRect(int x, int y, const SDL_Rect& rect) const;
     bool windowPointInLogicalRect(int windowX, int windowY, const SDL_Rect& logicalRect) const;

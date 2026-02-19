@@ -26,6 +26,8 @@ cmake --build build -j
 - In game:
   - `WASD`: move
   - `Mouse`: look around
-  - `Space` / `Left Ctrl`: fly up/down
+  - `Space`: jump
+  - `Left Ctrl` or `C` (hold): crouch
+  - Auto-step: walk into short ledges to climb them
   - `F11` or `Alt+Enter`: toggle fullscreen
   - `Esc`: back to menu
