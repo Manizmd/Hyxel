@@ -27,6 +27,11 @@ void appendQuad(std::vector<ChunkMeshRenderer::Vertex>& vertices, std::vector<ui
     indices.push_back(base + 3);
 }
 
+float grassJitter(int x, int z) {
+    const float n = std::sin(static_cast<float>(x) * 12.9898f + static_cast<float>(z) * 78.233f) * 43758.5453f;
+    return (n - std::floor(n)) * 2.0f - 1.0f;
+}
+
 } // namespace
 
 ChunkMeshRenderer::ChunkMeshRenderer(float voxelSize) : voxelSize_(voxelSize) {}
@@ -76,7 +81,10 @@ void ChunkMeshRenderer::buildMesh(const VoxelWorld& world, int cx, int cz, Mesh&
                 const float z0 = static_cast<float>(wz) * voxelSize_;
                 const float z1 = static_cast<float>(wz + 1) * voxelSize_;
 
-                const float topR = 0.42f, topG = 0.68f, topB = 0.38f;
+                const float jitter = grassJitter(wx, wz);
+                const float topR = std::clamp(0.42f + jitter * 0.07f, 0.25f, 0.60f);
+                const float topG = std::clamp(0.68f + jitter * 0.10f, 0.45f, 0.90f);
+                const float topB = std::clamp(0.38f + jitter * 0.05f, 0.20f, 0.55f);
                 const float sideR = 0.34f, sideG = 0.54f, sideB = 0.31f;
                 const float darkR = 0.26f, darkG = 0.40f, darkB = 0.24f;
 
