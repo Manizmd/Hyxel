@@ -235,10 +235,20 @@ void ChunkMeshRenderer::buildMesh(const VoxelWorld& world, int cx, int cz, Mesh&
     }
 }
 
-void ChunkMeshRenderer::syncMeshes(const VoxelWorld& world) {
+void ChunkMeshRenderer::syncMeshes(const VoxelWorld& world, const Player& camera) {
     const auto coords = world.loadedChunkCoords();
     std::unordered_set<int64_t> keep;
     keep.reserve(coords.size());
+
+    struct MissingChunk {
+        int cx = 0;
+        int cz = 0;
+        float distSq = 0.0f;
+    };
+    std::vector<MissingChunk> missing;
+    missing.reserve(coords.size());
+
+    const float chunkWorldSize = static_cast<float>(world.chunkSize()) * voxelSize_;
 
     for (const auto& c : coords) {
         const int cx = c.first;
@@ -246,12 +256,26 @@ void ChunkMeshRenderer::syncMeshes(const VoxelWorld& world) {
         const int64_t key = keyFor(cx, cz);
         keep.insert(key);
         if (meshes_.find(key) == meshes_.end()) {
-            Mesh mesh;
-            mesh.cx = cx;
-            mesh.cz = cz;
-            buildMesh(world, cx, cz, mesh);
-            meshes_.emplace(key, std::move(mesh));
+            const float centerX = (static_cast<float>(cx) + 0.5f) * chunkWorldSize;
+            const float centerZ = (static_cast<float>(cz) + 0.5f) * chunkWorldSize;
+            const float dx = centerX - camera.position.x;
+            const float dz = centerZ - camera.position.z;
+            missing.push_back(MissingChunk{cx, cz, dx * dx + dz * dz});
         }
+    }
+
+    std::sort(missing.begin(), missing.end(),
+              [](const MissingChunk& a, const MissingChunk& b) { return a.distSq < b.distSq; });
+
+    const int buildCount = std::min(static_cast<int>(missing.size()), meshBuildBudgetPerFrame_);
+    for (int i = 0; i < buildCount; ++i) {
+        const MissingChunk& m = missing[static_cast<size_t>(i)];
+        const int64_t key = keyFor(m.cx, m.cz);
+        Mesh mesh;
+        mesh.cx = m.cx;
+        mesh.cz = m.cz;
+        buildMesh(world, m.cx, m.cz, mesh);
+        meshes_.emplace(key, std::move(mesh));
     }
 
     for (auto it = meshes_.begin(); it != meshes_.end();) {
@@ -264,7 +288,7 @@ void ChunkMeshRenderer::syncMeshes(const VoxelWorld& world) {
 }
 
 void ChunkMeshRenderer::syncAndRender(const VoxelWorld& world, const Player& camera, int screenWidth, int screenHeight) {
-    syncMeshes(world);
+    syncMeshes(world, camera);
 
     glViewport(0, 0, screenWidth, screenHeight);
     glEnable(GL_DEPTH_TEST);
@@ -288,10 +312,18 @@ void ChunkMeshRenderer::syncAndRender(const VoxelWorld& world, const Player& cam
     const float chunkWorldSize = static_cast<float>(world.chunkSize()) * voxelSize_;
     const float cullDistance = renderDistance_;
 
-    const float lodStartDistance = renderDistance_ * 0.58f;
+    const float lodStartDistance = renderDistance_ * 0.42f;
     const float lodStartSq = lodStartDistance * lodStartDistance;
-    const float cpuModeCullDistance = renderDistance_ * 0.75f;
+    const float cpuModeCullDistance = renderDistance_ * 0.62f;
     const float cpuModeCullSq = cpuModeCullDistance * cpuModeCullDistance;
+
+    const float camForwardX = -std::sin(camera.yaw);
+    const float camForwardZ = -std::cos(camera.yaw);
+    const float fovY = 1.0f;
+    const float aspect = static_cast<float>(screenWidth) / static_cast<float>(screenHeight);
+    const float halfFovX = std::atan(std::tan(fovY * 0.5f) * aspect);
+    const float viewPadding = 0.08f;
+    const float minViewDot = std::cos(halfFovX + viewPadding);
 
     for (const auto& it : meshes_) {
         const Mesh& mesh = it.second;
@@ -302,6 +334,17 @@ void ChunkMeshRenderer::syncAndRender(const VoxelWorld& world, const Player& cam
         const float distSq = dx * dx + dz * dz;
         if (distSq > (cullDistance * cullDistance)) {
             continue;
+        }
+
+        // Skip chunks outside horizontal view cone.
+        if (distSq > 0.000001f) {
+            const float invLen = 1.0f / std::sqrt(distSq);
+            const float dirX = dx * invLen;
+            const float dirZ = dz * invLen;
+            const float viewDot = dirX * camForwardX + dirZ * camForwardZ;
+            if (viewDot < minViewDot) {
+                continue;
+            }
         }
 
         const bool forceLodOnly = !gpuChunkRendering_;

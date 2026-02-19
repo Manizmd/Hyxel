@@ -40,10 +40,11 @@ class ChunkMeshRenderer {
     float voxelSize_;
     float renderDistance_ = 70.0f;
     bool gpuChunkRendering_ = true;
+    int meshBuildBudgetPerFrame_ = 1;
     std::unordered_map<int64_t, Mesh> meshes_;
 
     int64_t keyFor(int cx, int cz) const;
-    void syncMeshes(const VoxelWorld& world);
+    void syncMeshes(const VoxelWorld& world, const Player& camera);
     void buildMesh(const VoxelWorld& world, int cx, int cz, Mesh& outMesh) const;
     void setPerspective(float fovYRadians, float aspect, float nearPlane, float farPlane) const;
 };

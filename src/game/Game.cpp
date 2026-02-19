@@ -100,7 +100,7 @@ bool Game::initialize() {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
-    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
+    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 540,
                                SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!window_) {
         SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
@@ -419,7 +419,7 @@ void Game::update(float dt) {
         return;
     }
 
-    world_.updateStreaming(player_.position, kBlockSize);
+    world_.updateStreaming(player_.position, kBlockSize, player_.yaw);
     syncMultiplayer();
 
     verticalVelocity_ = std::max(verticalVelocity_ - (kGravity * dt), -kMaxFallSpeed);
@@ -518,7 +518,7 @@ void Game::startGame(PlayMode mode) {
 
     player_ = Player{};
     player_.position = {0.0f, static_cast<float>(world_.height()) * kBlockSize * 0.65f, 0.0f};
-    world_.updateStreaming(player_.position, kBlockSize);
+    world_.updateStreaming(player_.position, kBlockSize, player_.yaw);
     player_.position = findSpawnPosition();
 
     verticalVelocity_ = 0.0f;
