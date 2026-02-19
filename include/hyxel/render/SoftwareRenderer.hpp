@@ -19,6 +19,7 @@ class SoftwareRenderer {
     int renderHeight_;
     float fovY_;
     float voxelSize_;
+    int pixelStep_;
 
     bool castRay(const VoxelWorld& world, const Vec3& origin, const Vec3& direction, float maxDistance,
                  float& outDistance, Vec3& outNormal) const;

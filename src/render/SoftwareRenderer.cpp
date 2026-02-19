@@ -6,11 +6,12 @@
 namespace hyxel {
 
 SoftwareRenderer::SoftwareRenderer(SDL_Renderer* renderer, int renderWidth, int renderHeight, float voxelSize)
-    : renderer_(renderer), renderWidth_(renderWidth), renderHeight_(renderHeight), fovY_(1.0472f), voxelSize_(voxelSize) {}
+    : renderer_(renderer), renderWidth_(renderWidth), renderHeight_(renderHeight), fovY_(1.0472f), voxelSize_(voxelSize), pixelStep_(2) {}
 
 void SoftwareRenderer::drawPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b) const {
     SDL_SetRenderDrawColor(renderer_, r, g, b, 255);
-    SDL_RenderDrawPoint(renderer_, x, y);
+    SDL_Rect px{x, y, pixelStep_, pixelStep_};
+    SDL_RenderFillRect(renderer_, &px);
 }
 
 bool SoftwareRenderer::castRay(const VoxelWorld& world, const Vec3& origin, const Vec3& direction, float maxDistance,
@@ -39,7 +40,13 @@ bool SoftwareRenderer::castRay(const VoxelWorld& world, const Vec3& origin, cons
                                      : (static_cast<float>(mapZ + 1) - origin.z) * deltaDistZ;
 
     float distance = 0.0f;
+    int steps = 0;
+    constexpr int kMaxRaySteps = 220;
     while (distance < maxDistance) {
+        if (++steps > kMaxRaySteps) {
+            break;
+        }
+
         if (world.isSolid(mapX, mapY, mapZ)) {
             outDistance = distance;
             return true;
@@ -62,7 +69,7 @@ bool SoftwareRenderer::castRay(const VoxelWorld& world, const Vec3& origin, cons
             outNormal = {0.0f, 0.0f, -static_cast<float>(stepZ)};
         }
 
-        if (mapX < 0 || mapY < 0 || mapZ < 0 || mapX >= world.width() || mapY >= world.height() || mapZ >= world.depth()) {
+        if (mapY < 0 || mapY >= world.height()) {
             break;
         }
     }
@@ -86,8 +93,8 @@ void SoftwareRenderer::render(const VoxelWorld& world, const Player& player) {
     const float invVoxelSize = 1.0f / voxelSize_;
     const Vec3 voxelOrigin = player.position * invVoxelSize;
 
-    for (int y = 0; y < renderHeight_; ++y) {
-        for (int x = 0; x < renderWidth_; ++x) {
+    for (int y = 0; y < renderHeight_; y += pixelStep_) {
+        for (int x = 0; x < renderWidth_; x += pixelStep_) {
             const float ndcX = (2.0f * static_cast<float>(x) / static_cast<float>(renderWidth_) - 1.0f) * aspect;
             const float ndcY = 1.0f - 2.0f * static_cast<float>(y) / static_cast<float>(renderHeight_);
 
@@ -98,9 +105,9 @@ void SoftwareRenderer::render(const VoxelWorld& world, const Player& player) {
             float hitDistance = 0.0f;
             Vec3 hitNormal{0.0f, 1.0f, 0.0f};
 
-            if (castRay(world, voxelOrigin, rayDir, 64.0f * invVoxelSize, hitDistance, hitNormal)) {
+            if (castRay(world, voxelOrigin, rayDir, 24.0f * invVoxelSize, hitDistance, hitNormal)) {
                 hitDistance *= voxelSize_;
-                const float fog = std::clamp(1.0f - hitDistance / 50.0f, 0.12f, 1.0f);
+                const float fog = std::clamp(1.0f - hitDistance / 20.0f, 0.12f, 1.0f);
                 const float sun = std::clamp(dot(normalize(hitNormal), normalize(Vec3{0.5f, 1.0f, 0.2f})), 0.2f, 1.0f);
                 const float light = fog * sun;
 

@@ -1,16 +1,18 @@
 #include "hyxel/game/Game.hpp"
 
+#include <SDL2/SDL_opengl.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cctype>
+#include <cstring>
 
 namespace hyxel {
 
 namespace {
 
-constexpr int kLogicalWidth = 320;
-constexpr int kLogicalHeight = 180;
 constexpr float kBlockSize = 0.08f;
 constexpr float kPlayerRadius = 0.18f;
 constexpr float kStandHeight = 1.45f;
@@ -63,8 +65,6 @@ std::array<uint8_t, 7> glyphFor(char c) {
         case 'Y': return {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04};
         case 'Z': return {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F};
         case ':': return {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
-        case '.': return {0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06};
-        case '-': return {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
         case ' ': return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
         default: return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     }
@@ -72,7 +72,7 @@ std::array<uint8_t, 7> glyphFor(char c) {
 
 } // namespace
 
-Game::Game() : world_(64, 48, 64) {}
+Game::Game() : world_(64, 64, 64), renderer_(kBlockSize) {}
 
 Game::~Game() {
     cleanup();
@@ -84,30 +84,31 @@ bool Game::initialize() {
         return false;
     }
 
-    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 540, SDL_WINDOW_SHOWN);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+
+    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
+                               SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!window_) {
         SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
         cleanup();
         return false;
     }
 
-    renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED);
-    if (!renderer_) {
-        SDL_Log("SDL_CreateRenderer failed: %s", SDL_GetError());
+    glContext_ = SDL_GL_CreateContext(window_);
+    if (!glContext_) {
+        SDL_Log("SDL_GL_CreateContext failed: %s", SDL_GetError());
         cleanup();
         return false;
     }
 
-    SDL_RenderSetLogicalSize(renderer_, kLogicalWidth, kLogicalHeight);
+    SDL_GL_SetSwapInterval(1);
 
     world_.generateTerrain();
-    softwareRenderer_ = std::make_unique<SoftwareRenderer>(renderer_, kLogicalWidth, kLogicalHeight, kBlockSize);
-
-    hostStatus_ = "OFFLINE";
-    joinStatus_ = "OFFLINE";
-
     setMouseCaptured(false);
-    setTextInputActive(false);
     return true;
 }
 
@@ -143,52 +144,65 @@ void Game::processInput(float dt) {
                 toggleFullscreen();
                 continue;
             }
-        }
 
-        if (scene_ == Scene::InGame) {
-            leftMouseWasDown_ = false;
-            if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
-                network_.disconnect();
-                hostStatus_ = "OFFLINE";
-                joinStatus_ = "OFFLINE";
+            if (scene_ == Scene::InGame && event.key.keysym.sym == SDLK_ESCAPE) {
                 scene_ = Scene::MainMenu;
                 setMouseCaptured(false);
-                setTextInputActive(false);
                 continue;
             }
-            if (event.type == SDL_MOUSEMOTION) {
-                player_.yaw -= static_cast<float>(event.motion.xrel) * 0.0025f;
-                player_.pitch -= static_cast<float>(event.motion.yrel) * 0.0020f;
-                player_.pitch = std::clamp(player_.pitch, -1.2f, 1.2f);
-            }
-        } else {
-            if (event.type == SDL_KEYDOWN) {
-                processMenuKey(event);
-            }
-            if (event.type == SDL_TEXTINPUT) {
-                processMenuText(event);
-            }
 
+            if (scene_ == Scene::PlayMenu && event.key.keysym.sym == SDLK_ESCAPE) {
+                scene_ = Scene::MainMenu;
+                continue;
+            }
+        }
+
+        if (scene_ == Scene::InGame && event.type == SDL_MOUSEMOTION) {
+            player_.yaw -= static_cast<float>(event.motion.xrel) * 0.0025f;
+            player_.pitch -= static_cast<float>(event.motion.yrel) * 0.0020f;
+            player_.pitch = std::clamp(player_.pitch, -1.2f, 1.2f);
         }
     }
 
     if (scene_ != Scene::InGame) {
-        int mouseWindowX = 0;
-        int mouseWindowY = 0;
-        const Uint32 mouseMask = SDL_GetMouseState(&mouseWindowX, &mouseWindowY);
-        const bool leftMouseDown = (mouseMask & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
-        if (leftMouseDown && !leftMouseWasDown_) {
-            processMenuInput(mouseWindowX, mouseWindowY);
+        int mx = 0;
+        int my = 0;
+        const Uint32 mask = SDL_GetMouseState(&mx, &my);
+        const bool leftDown = (mask & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
+        if (leftDown && !leftMouseWasDown_) {
+            int w = 1;
+            int h = 1;
+            SDL_GetWindowSize(window_, &w, &h);
+
+            if (scene_ == Scene::MainMenu) {
+                Button play{w * 0.5f - 120.0f, h * 0.5f - 30.0f, 240.0f, 46.0f, "PLAY"};
+                Button quit{w * 0.5f - 120.0f, h * 0.5f + 28.0f, 240.0f, 46.0f, "QUIT"};
+                if (isPointInButton(mx, my, play)) {
+                    scene_ = Scene::PlayMenu;
+                } else if (isPointInButton(mx, my, quit)) {
+                    running_ = false;
+                }
+            } else if (scene_ == Scene::PlayMenu) {
+                Button single{w * 0.5f - 140.0f, h * 0.5f - 62.0f, 280.0f, 42.0f, "SINGLE PLAYER"};
+                Button host{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "HOST"};
+                Button join{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "JOIN"};
+                Button back{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "BACK"};
+
+                if (isPointInButton(mx, my, single)) {
+                    startGame(PlayMode::SinglePlayer);
+                } else if (isPointInButton(mx, my, host)) {
+                    startGame(PlayMode::Host);
+                } else if (isPointInButton(mx, my, join)) {
+                    startGame(PlayMode::Join);
+                } else if (isPointInButton(mx, my, back)) {
+                    scene_ = Scene::MainMenu;
+                }
+            }
         }
-        leftMouseWasDown_ = leftMouseDown;
+        leftMouseWasDown_ = leftDown;
+        return;
     }
 
-    if (scene_ == Scene::InGame) {
-        processGameInput(dt);
-    }
-}
-
-void Game::processGameInput(float dt) {
     const Uint8* keys = SDL_GetKeyboardState(nullptr);
     const bool crouchHeld = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C];
     if (crouchHeld) {
@@ -199,7 +213,7 @@ void Game::processGameInput(float dt) {
 
     const float moveSpeed = isCrouching_ ? kCrouchMoveSpeed : kMoveSpeed;
 
-    const Vec3 forward = {std::sin(player_.yaw), 0.0f, std::cos(player_.yaw)};
+    const Vec3 forward = {-std::sin(player_.yaw), 0.0f, -std::cos(player_.yaw)};
     const Vec3 right = {-forward.z, 0.0f, forward.x};
 
     Vec3 moveDir{0.0f, 0.0f, 0.0f};
@@ -216,8 +230,7 @@ void Game::processGameInput(float dt) {
         moveDir += right * -1.0f;
     }
 
-    const bool jumpDown = keys[SDL_SCANCODE_SPACE];
-    if (jumpDown && isGrounded_) {
+    if (keys[SDL_SCANCODE_SPACE] && isGrounded_) {
         verticalVelocity_ = kJumpSpeed;
         isGrounded_ = false;
     }
@@ -257,252 +270,20 @@ void Game::processGameInput(float dt) {
     }
 }
 
-void Game::processMenuInput(int windowX, int windowY) {
-    if (scene_ == Scene::MainMenu) {
-        const Button play{{kLogicalWidth / 2 - 58, 78, 116, 22}, "PLAY"};
-        const Button quit{{kLogicalWidth / 2 - 58, 106, 116, 22}, "QUIT"};
-
-        if (windowPointInLogicalRect(windowX, windowY, play.rect)) {
-            scene_ = Scene::PlayMenu;
-        } else if (windowPointInLogicalRect(windowX, windowY, quit.rect)) {
-            running_ = false;
-        }
-        return;
-    }
-
-    if (scene_ == Scene::PlayMenu) {
-        const Button single{{kLogicalWidth / 2 - 66, 56, 132, 20}, "SINGLE PLAYER"};
-        const Button host{{kLogicalWidth / 2 - 66, 82, 132, 20}, "HOST"};
-        const Button join{{kLogicalWidth / 2 - 66, 108, 132, 20}, "JOIN"};
-        const Button back{{kLogicalWidth / 2 - 66, 134, 132, 20}, "BACK"};
-
-        if (windowPointInLogicalRect(windowX, windowY, single.rect)) {
-            startGame(PlayMode::SinglePlayer);
-        } else if (windowPointInLogicalRect(windowX, windowY, host.rect)) {
-            scene_ = Scene::HostMenu;
-            activeInput_ = InputField::HostPort;
-            hostStatus_ = "OFFLINE";
-            setTextInputActive(true);
-        } else if (windowPointInLogicalRect(windowX, windowY, join.rect)) {
-            scene_ = Scene::JoinMenu;
-            activeInput_ = InputField::JoinIp;
-            joinStatus_ = "OFFLINE";
-            setTextInputActive(true);
-        } else if (windowPointInLogicalRect(windowX, windowY, back.rect)) {
-            scene_ = Scene::MainMenu;
-        }
-        return;
-    }
-
-    if (scene_ == Scene::HostMenu) {
-        const SDL_Rect portRect{kLogicalWidth / 2 - 64, 58, 128, 18};
-        const Button startHost{{kLogicalWidth / 2 - 66, 88, 132, 20}, "START HOST"};
-        const Button startGameBtn{{kLogicalWidth / 2 - 66, 114, 132, 20}, "START GAME"};
-        const Button back{{kLogicalWidth / 2 - 66, 140, 132, 20}, "BACK"};
-
-        if (windowPointInLogicalRect(windowX, windowY, portRect)) {
-            activeInput_ = InputField::HostPort;
-        } else if (windowPointInLogicalRect(windowX, windowY, startHost.rect)) {
-            const uint16_t port = parsePortOrDefault(hostPortInput_, 25565);
-            if (network_.startHost(port)) {
-                hostStatus_ = network_.status();
-            } else {
-                hostStatus_ = network_.status();
-            }
-        } else if (windowPointInLogicalRect(windowX, windowY, startGameBtn.rect)) {
-            startGame(PlayMode::Host);
-        } else if (windowPointInLogicalRect(windowX, windowY, back.rect)) {
-            network_.disconnect();
-            hostStatus_ = "OFFLINE";
-            scene_ = Scene::PlayMenu;
-            activeInput_ = InputField::None;
-            setTextInputActive(false);
-        }
-        return;
-    }
-
-    if (scene_ == Scene::JoinMenu) {
-        const SDL_Rect ipRect{kLogicalWidth / 2 - 64, 52, 128, 18};
-        const SDL_Rect portRect{kLogicalWidth / 2 - 64, 80, 128, 18};
-        const Button connect{{kLogicalWidth / 2 - 66, 110, 132, 20}, "CONNECT"};
-        const Button back{{kLogicalWidth / 2 - 66, 136, 132, 20}, "BACK"};
-
-        if (windowPointInLogicalRect(windowX, windowY, ipRect)) {
-            activeInput_ = InputField::JoinIp;
-        } else if (windowPointInLogicalRect(windowX, windowY, portRect)) {
-            activeInput_ = InputField::JoinPort;
-        } else if (windowPointInLogicalRect(windowX, windowY, connect.rect)) {
-            const uint16_t port = parsePortOrDefault(joinPortInput_, 25565);
-            if (network_.startJoin(joinIpInput_, port)) {
-                joinStatus_ = network_.status();
-                if (network_.isConnected()) {
-                    startGame(PlayMode::Join);
-                }
-            } else {
-                joinStatus_ = network_.status();
-            }
-        } else if (windowPointInLogicalRect(windowX, windowY, back.rect)) {
-            network_.disconnect();
-            joinStatus_ = "OFFLINE";
-            scene_ = Scene::PlayMenu;
-            activeInput_ = InputField::None;
-            setTextInputActive(false);
-        }
-    }
-}
-
-void Game::processMenuKey(const SDL_Event& event) {
-    if (scene_ == Scene::MainMenu) {
-        if (event.key.keysym.sym == SDLK_1 || event.key.keysym.sym == SDLK_RETURN || event.key.keysym.sym == SDLK_KP_ENTER) {
-            scene_ = Scene::PlayMenu;
-            return;
-        }
-        if (event.key.keysym.sym == SDLK_2 || event.key.keysym.sym == SDLK_q) {
-            running_ = false;
-            return;
-        }
-    } else if (scene_ == Scene::PlayMenu) {
-        if (event.key.keysym.sym == SDLK_1) {
-            startGame(PlayMode::SinglePlayer);
-            return;
-        }
-        if (event.key.keysym.sym == SDLK_2) {
-            scene_ = Scene::HostMenu;
-            activeInput_ = InputField::HostPort;
-            hostStatus_ = "OFFLINE";
-            setTextInputActive(true);
-            return;
-        }
-        if (event.key.keysym.sym == SDLK_3) {
-            scene_ = Scene::JoinMenu;
-            activeInput_ = InputField::JoinIp;
-            joinStatus_ = "OFFLINE";
-            setTextInputActive(true);
-            return;
-        }
-        if (event.key.keysym.sym == SDLK_4) {
-            scene_ = Scene::MainMenu;
-            return;
-        }
-    }
-
-    if (event.key.keysym.sym == SDLK_ESCAPE) {
-        if (scene_ == Scene::PlayMenu) {
-            scene_ = Scene::MainMenu;
-            setTextInputActive(false);
-            activeInput_ = InputField::None;
-        } else if (scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu) {
-            network_.disconnect();
-            hostStatus_ = "OFFLINE";
-            joinStatus_ = "OFFLINE";
-            scene_ = Scene::PlayMenu;
-            setTextInputActive(false);
-            activeInput_ = InputField::None;
-        }
-        return;
-    }
-
-    if (event.key.keysym.sym == SDLK_BACKSPACE) {
-        std::string* target = nullptr;
-        if (activeInput_ == InputField::HostPort) {
-            target = &hostPortInput_;
-        } else if (activeInput_ == InputField::JoinIp) {
-            target = &joinIpInput_;
-        } else if (activeInput_ == InputField::JoinPort) {
-            target = &joinPortInput_;
-        }
-
-        if (target && !target->empty()) {
-            target->pop_back();
-        }
-        return;
-    }
-
-    if (event.key.keysym.sym == SDLK_TAB && scene_ == Scene::JoinMenu) {
-        if (activeInput_ == InputField::JoinIp) {
-            activeInput_ = InputField::JoinPort;
-        } else {
-            activeInput_ = InputField::JoinIp;
-        }
-        return;
-    }
-
-    if (event.key.keysym.sym == SDLK_RETURN || event.key.keysym.sym == SDLK_KP_ENTER) {
-        if (scene_ == Scene::HostMenu) {
-            const uint16_t port = parsePortOrDefault(hostPortInput_, 25565);
-            network_.startHost(port);
-            hostStatus_ = network_.status();
-        } else if (scene_ == Scene::JoinMenu) {
-            const uint16_t port = parsePortOrDefault(joinPortInput_, 25565);
-            network_.startJoin(joinIpInput_, port);
-            joinStatus_ = network_.status();
-            if (network_.isConnected()) {
-                startGame(PlayMode::Join);
-            }
-        }
-    }
-}
-
-void Game::processMenuText(const SDL_Event& event) {
-    std::string* target = nullptr;
-    if (activeInput_ == InputField::HostPort) {
-        target = &hostPortInput_;
-    } else if (activeInput_ == InputField::JoinIp) {
-        target = &joinIpInput_;
-    } else if (activeInput_ == InputField::JoinPort) {
-        target = &joinPortInput_;
-    }
-
-    if (!target) {
-        return;
-    }
-
-    for (const char* p = event.text.text; *p != '\0'; ++p) {
-        const char ch = *p;
-        if (activeInput_ == InputField::JoinIp) {
-            if (((ch >= '0' && ch <= '9') || ch == '.') && target->size() < 15) {
-                target->push_back(ch);
-            }
-        } else {
-            if (ch >= '0' && ch <= '9' && target->size() < 5) {
-                target->push_back(ch);
-            }
-        }
-    }
-}
-
-void Game::startGame(PlayMode mode) {
-    mode_ = mode;
-    player_ = Player{};
-    player_.position = findSpawnPosition();
-    lastSafePosition_ = player_.position;
-    hasLastSafePosition_ = true;
-    verticalVelocity_ = 0.0f;
-    isGrounded_ = false;
-    isCrouching_ = false;
-    world_.generateTerrain();
-    scene_ = Scene::InGame;
-    activeInput_ = InputField::None;
-    setTextInputActive(false);
-    setMouseCaptured(true);
-}
-
 void Game::update(float dt) {
-    (void)dt;
-
-    network_.poll();
-    if (scene_ == Scene::HostMenu) {
-        hostStatus_ = network_.status();
-    } else if (scene_ == Scene::JoinMenu) {
-        joinStatus_ = network_.status();
-        if (network_.isConnected()) {
-            startGame(PlayMode::Join);
-        }
+    fpsAccum_ += dt;
+    ++fpsFrames_;
+    if (fpsAccum_ >= 0.25f) {
+        displayedFps_ = static_cast<int>(std::round(static_cast<float>(fpsFrames_) / fpsAccum_));
+        fpsAccum_ = 0.0f;
+        fpsFrames_ = 0;
     }
 
     if (scene_ != Scene::InGame) {
         return;
     }
+
+    world_.updateStreaming(player_.position, kBlockSize);
 
     verticalVelocity_ = std::max(verticalVelocity_ - (kGravity * dt), -kMaxFallSpeed);
 
@@ -513,28 +294,6 @@ void Game::update(float dt) {
         player_.position.y = target.y;
         isGrounded_ = false;
     } else {
-        const float direction = verticalVelocity_ > 0.0f ? 1.0f : -1.0f;
-        float lo = player_.position.y;
-        float hi = target.y;
-        for (int i = 0; i < 8; ++i) {
-            const float mid = 0.5f * (lo + hi);
-            Vec3 probe = player_.position;
-            probe.y = mid;
-            if (collidesAt(probe, playerHeight)) {
-                if (direction > 0.0f) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            } else {
-                if (direction > 0.0f) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-        }
-        player_.position.y = (direction > 0.0f) ? lo : hi;
         if (verticalVelocity_ < 0.0f) {
             isGrounded_ = true;
         }
@@ -542,185 +301,58 @@ void Game::update(float dt) {
     }
 
     Vec3 groundProbe = player_.position;
-    groundProbe.y -= (kBlockSize * 0.3f);
+    groundProbe.y -= (kBlockSize * 0.35f);
     if (collidesAt(groundProbe, playerHeight)) {
         isGrounded_ = true;
     }
 
-    const float minX = kPlayerRadius;
     const float minY = 0.05f;
-    const float minZ = kPlayerRadius;
-    const float maxX = std::max(minX, static_cast<float>(world_.width()) * kBlockSize - kPlayerRadius);
     const float maxY = std::max(minY, static_cast<float>(world_.height()) * kBlockSize - playerHeight);
-    const float maxZ = std::max(minZ, static_cast<float>(world_.depth()) * kBlockSize - kPlayerRadius);
-    player_.position.x = std::clamp(player_.position.x, minX, maxX);
     player_.position.y = std::clamp(player_.position.y, minY, maxY);
-    player_.position.z = std::clamp(player_.position.z, minZ, maxZ);
-
-    if (!collidesAt(player_.position, playerHeight)) {
-        lastSafePosition_ = player_.position;
-        hasLastSafePosition_ = true;
-    }
-
-    if (collidesAt(player_.position, playerHeight)) {
-        bool resolved = false;
-
-        // Try to resolve tiny overlaps locally before falling back to respawn.
-        for (int i = 0; i < 12; ++i) {
-            Vec3 candidate = player_.position;
-            candidate.y += (kBlockSize * 0.35f);
-            if (!collidesAt(candidate, playerHeight)) {
-                player_.position = candidate;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = true;
-                resolved = true;
-                break;
-            }
-        }
-
-        if (!resolved) {
-            const float step = kBlockSize * 0.4f;
-            const std::array<Vec3, 8> offsets = {
-                Vec3{ step, 0.0f, 0.0f}, Vec3{-step, 0.0f, 0.0f},
-                Vec3{0.0f, 0.0f,  step}, Vec3{0.0f, 0.0f, -step},
-                Vec3{ step, 0.0f,  step}, Vec3{-step, 0.0f,  step},
-                Vec3{ step, 0.0f, -step}, Vec3{-step, 0.0f, -step},
-            };
-            for (const Vec3& offset : offsets) {
-                Vec3 candidate = player_.position + offset;
-                if (!collidesAt(candidate, playerHeight)) {
-                    player_.position = candidate;
-                    verticalVelocity_ = 0.0f;
-                    resolved = true;
-                    break;
-                }
-            }
-        }
-
-        if (!resolved) {
-            if (hasLastSafePosition_) {
-                player_.position = lastSafePosition_;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = false;
-            } else {
-                player_.position = findSpawnPosition();
-                lastSafePosition_ = player_.position;
-                hasLastSafePosition_ = true;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = false;
-            }
-        }
-    } else {
-        lastSafePosition_ = player_.position;
-        hasLastSafePosition_ = true;
-    }
 }
 
 void Game::render() {
-    if (scene_ == Scene::MainMenu) {
-        renderMainMenu();
-    } else if (scene_ == Scene::PlayMenu) {
-        renderPlayMenu();
-    } else if (scene_ == Scene::HostMenu) {
-        renderHostMenu();
-    } else if (scene_ == Scene::JoinMenu) {
-        renderJoinMenu();
+    int w = 1;
+    int h = 1;
+    SDL_GetWindowSize(window_, &w, &h);
+
+    if (scene_ == Scene::InGame) {
+        Player camera = player_;
+        camera.position.y += currentEyeHeight();
+        renderer_.syncAndRender(world_, camera, w, h);
+        renderHud(w, h);
+    } else if (scene_ == Scene::MainMenu) {
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.07f, 0.10f, 0.18f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        renderMainMenu(w, h);
+        renderHud(w, h);
     } else {
-        renderGame();
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.06f, 0.12f, 0.20f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        renderPlayMenu(w, h);
+        renderHud(w, h);
     }
 
-    SDL_RenderPresent(renderer_);
+    SDL_GL_SwapWindow(window_);
 }
 
-void Game::renderMainMenu() {
-    SDL_SetRenderDrawColor(renderer_, 11, 14, 24, 255);
-    SDL_RenderClear(renderer_);
+void Game::startGame(PlayMode mode) {
+    mode_ = mode;
+    world_.generateTerrain();
 
-    drawText(118, 36, "HYXEL", {230, 236, 248, 255}, 3);
+    player_ = Player{};
+    player_.position = {0.0f, static_cast<float>(world_.height()) * kBlockSize * 0.65f, 0.0f};
+    world_.updateStreaming(player_.position, kBlockSize);
+    player_.position = findSpawnPosition();
 
-    const Button play{{kLogicalWidth / 2 - 58, 78, 116, 22}, "PLAY"};
-    const Button quit{{kLogicalWidth / 2 - 58, 106, 116, 22}, "QUIT"};
+    verticalVelocity_ = 0.0f;
+    isGrounded_ = false;
+    isCrouching_ = false;
 
-    renderButton(play, isButtonHovered(play));
-    renderButton(quit, isButtonHovered(quit));
-}
-
-void Game::renderPlayMenu() {
-    SDL_SetRenderDrawColor(renderer_, 10, 18, 28, 255);
-    SDL_RenderClear(renderer_);
-
-    drawText(111, 24, "PLAY MODE", {230, 236, 248, 255}, 2);
-
-    const Button single{{kLogicalWidth / 2 - 66, 56, 132, 20}, "SINGLE PLAYER"};
-    const Button host{{kLogicalWidth / 2 - 66, 82, 132, 20}, "HOST"};
-    const Button join{{kLogicalWidth / 2 - 66, 108, 132, 20}, "JOIN"};
-    const Button back{{kLogicalWidth / 2 - 66, 134, 132, 20}, "BACK"};
-
-    renderButton(single, isButtonHovered(single));
-    renderButton(host, isButtonHovered(host));
-    renderButton(join, isButtonHovered(join));
-    renderButton(back, isButtonHovered(back));
-}
-
-void Game::renderHostMenu() {
-    SDL_SetRenderDrawColor(renderer_, 12, 20, 30, 255);
-    SDL_RenderClear(renderer_);
-
-    drawText(122, 20, "HOST", {230, 236, 248, 255}, 2);
-
-    const SDL_Rect portRect{kLogicalWidth / 2 - 64, 58, 128, 18};
-    renderInputBox(portRect, "PORT", hostPortInput_, activeInput_ == InputField::HostPort);
-
-    const Button startHost{{kLogicalWidth / 2 - 66, 88, 132, 20}, "START HOST"};
-    const Button startGameBtn{{kLogicalWidth / 2 - 66, 114, 132, 20}, "START GAME"};
-    const Button back{{kLogicalWidth / 2 - 66, 140, 132, 20}, "BACK"};
-
-    renderButton(startHost, isButtonHovered(startHost));
-    renderButton(startGameBtn, isButtonHovered(startGameBtn));
-    renderButton(back, isButtonHovered(back));
-
-    drawText(56, 38, "STATUS", {180, 196, 214, 255}, 1);
-    drawText(56, 44, hostStatus_.c_str(), {226, 236, 245, 255}, 1);
-}
-
-void Game::renderJoinMenu() {
-    SDL_SetRenderDrawColor(renderer_, 13, 20, 33, 255);
-    SDL_RenderClear(renderer_);
-
-    drawText(124, 20, "JOIN", {230, 236, 248, 255}, 2);
-
-    const SDL_Rect ipRect{kLogicalWidth / 2 - 64, 52, 128, 18};
-    const SDL_Rect portRect{kLogicalWidth / 2 - 64, 80, 128, 18};
-    renderInputBox(ipRect, "IP", joinIpInput_, activeInput_ == InputField::JoinIp);
-    renderInputBox(portRect, "PORT", joinPortInput_, activeInput_ == InputField::JoinPort);
-
-    const Button connect{{kLogicalWidth / 2 - 66, 110, 132, 20}, "CONNECT"};
-    const Button back{{kLogicalWidth / 2 - 66, 136, 132, 20}, "BACK"};
-
-    renderButton(connect, isButtonHovered(connect));
-    renderButton(back, isButtonHovered(back));
-
-    drawText(56, 38, "STATUS", {180, 196, 214, 255}, 1);
-    drawText(56, 44, joinStatus_.c_str(), {226, 236, 245, 255}, 1);
-}
-
-void Game::renderGame() {
-    SDL_SetRenderDrawColor(renderer_, 8, 12, 22, 255);
-    SDL_RenderClear(renderer_);
-
-    Player cameraPlayer = player_;
-    cameraPlayer.position.y += currentEyeHeight();
-    softwareRenderer_->render(world_, cameraPlayer);
-
-    SDL_Rect crosshairH{kLogicalWidth / 2 - 3, kLogicalHeight / 2, 7, 1};
-    SDL_Rect crosshairV{kLogicalWidth / 2, kLogicalHeight / 2 - 3, 1, 7};
-    SDL_SetRenderDrawColor(renderer_, 240, 240, 240, 220);
-    SDL_RenderFillRect(renderer_, &crosshairH);
-    SDL_RenderFillRect(renderer_, &crosshairV);
-
-    drawText(5, 5, modeLabel(), {235, 240, 245, 255}, 1);
-    drawText(5, 12, isCrouching_ ? "STANCE: CROUCH" : "STANCE: STAND", {210, 224, 236, 255}, 1);
-    drawText(5, 19, isGrounded_ ? "GROUND: YES" : "GROUND: NO", {210, 224, 236, 255}, 1);
+    scene_ = Scene::InGame;
+    setMouseCaptured(true);
 }
 
 void Game::setMouseCaptured(bool captured) {
@@ -728,12 +360,152 @@ void Game::setMouseCaptured(bool captured) {
     SDL_ShowCursor(captured ? SDL_DISABLE : SDL_ENABLE);
 }
 
-void Game::setTextInputActive(bool active) {
-    if (active) {
-        SDL_StartTextInput();
-    } else {
-        SDL_StopTextInput();
+void Game::renderMainMenu(int w, int h) {
+    Button play{w * 0.5f - 120.0f, h * 0.5f - 30.0f, 240.0f, 46.0f, "PLAY"};
+    Button quit{w * 0.5f - 120.0f, h * 0.5f + 28.0f, 240.0f, 46.0f, "QUIT"};
+
+    begin2D(w, h);
+    drawText2D(w * 0.5f - 80.0f, h * 0.28f, "HYXEL", 5.0f, 0.92f, 0.95f, 1.0f);
+    renderButton(play, isButtonHovered(play));
+    renderButton(quit, isButtonHovered(quit));
+    end2D();
+}
+
+void Game::renderPlayMenu(int w, int h) {
+    Button single{w * 0.5f - 140.0f, h * 0.5f - 62.0f, 280.0f, 42.0f, "SINGLE PLAYER"};
+    Button host{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "HOST"};
+    Button join{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "JOIN"};
+    Button back{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "BACK"};
+
+    begin2D(w, h);
+    drawText2D(w * 0.5f - 140.0f, h * 0.24f, "PLAY MODE", 3.0f, 0.92f, 0.95f, 1.0f);
+    renderButton(single, isButtonHovered(single));
+    renderButton(host, isButtonHovered(host));
+    renderButton(join, isButtonHovered(join));
+    renderButton(back, isButtonHovered(back));
+    end2D();
+}
+
+void Game::renderHud(int w, int h) {
+    char fpsText[32];
+    std::snprintf(fpsText, sizeof(fpsText), "FPS: %d", displayedFps_);
+
+    const int len = static_cast<int>(std::strlen(fpsText));
+    const float fpsScale = 2.0f;
+    const float textWidth = ((static_cast<float>(len) * 6.0f) - 1.0f) * fpsScale;
+
+    begin2D(w, h);
+    const float fpsX = std::max(6.0f, static_cast<float>(w) - textWidth - 10.0f);
+    drawText2D(fpsX, 10.0f, fpsText, fpsScale, 0.94f, 0.96f, 1.0f);
+    if (scene_ == Scene::InGame) {
+        drawText2D(12.0f, 10.0f, modeLabel(), 2.0f, 0.88f, 0.92f, 0.98f);
     }
+    end2D();
+}
+
+void Game::renderButton(const Button& button, bool hovered) const {
+    const float bgR = hovered ? 0.34f : 0.18f;
+    const float bgG = hovered ? 0.50f : 0.28f;
+    const float bgB = hovered ? 0.75f : 0.45f;
+    const float brR = hovered ? 0.76f : 0.58f;
+    const float brG = hovered ? 0.85f : 0.70f;
+    const float brB = hovered ? 1.00f : 0.86f;
+
+    glColor3f(bgR, bgG, bgB);
+    glBegin(GL_QUADS);
+    glVertex2f(button.x, button.y);
+    glVertex2f(button.x + button.w, button.y);
+    glVertex2f(button.x + button.w, button.y + button.h);
+    glVertex2f(button.x, button.y + button.h);
+    glEnd();
+
+    glColor3f(brR, brG, brB);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(button.x, button.y);
+    glVertex2f(button.x + button.w, button.y);
+    glVertex2f(button.x + button.w, button.y + button.h);
+    glVertex2f(button.x, button.y + button.h);
+    glEnd();
+
+    const int len = static_cast<int>(std::strlen(button.label));
+    const float scale = 2.2f;
+    const float textWidth = (static_cast<float>(len) * 6.0f - 1.0f) * scale;
+    const float tx = button.x + (button.w - textWidth) * 0.5f;
+    const float ty = button.y + (button.h - (7.0f * scale)) * 0.5f;
+    drawText2D(tx, ty, button.label, scale, 0.95f, 0.97f, 1.0f);
+}
+
+bool Game::isButtonHovered(const Button& button) const {
+    int mx = 0;
+    int my = 0;
+    SDL_GetMouseState(&mx, &my);
+    return isPointInButton(mx, my, button);
+}
+
+bool Game::isPointInButton(int x, int y, const Button& button) const {
+    return static_cast<float>(x) >= button.x && static_cast<float>(x) <= (button.x + button.w) &&
+           static_cast<float>(y) >= button.y && static_cast<float>(y) <= (button.y + button.h);
+}
+
+void Game::begin2D(int w, int h) const {
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, static_cast<double>(w), static_cast<double>(h), 0.0, -1.0, 1.0);
+
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+}
+
+void Game::end2D() const {
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+}
+
+void Game::drawText2D(float x, float y, const char* text, float scale, float r, float g, float b) const {
+    glColor3f(r, g, b);
+
+    float cursorX = x;
+    for (const char* p = text; *p != '\0'; ++p) {
+        const auto glyph = glyphFor(*p);
+
+        for (int row = 0; row < 7; ++row) {
+            for (int col = 0; col < 5; ++col) {
+                if ((glyph[row] >> (4 - col)) & 1) {
+                    const float x0 = cursorX + static_cast<float>(col) * scale;
+                    const float y0 = y + static_cast<float>(row) * scale;
+                    const float x1 = x0 + scale;
+                    const float y1 = y0 + scale;
+                    glBegin(GL_QUADS);
+                    glVertex2f(x0, y0);
+                    glVertex2f(x1, y0);
+                    glVertex2f(x1, y1);
+                    glVertex2f(x0, y1);
+                    glEnd();
+                }
+            }
+        }
+
+        cursorX += 6.0f * scale;
+    }
+}
+
+const char* Game::modeLabel() const {
+    switch (mode_) {
+        case PlayMode::SinglePlayer:
+            return "MODE: SINGLE PLAYER";
+        case PlayMode::Host:
+            return "MODE: HOST";
+        case PlayMode::Join:
+            return "MODE: JOIN";
+    }
+    return "MODE: SINGLE PLAYER";
 }
 
 void Game::toggleFullscreen() {
@@ -747,27 +519,6 @@ void Game::toggleFullscreen() {
         SDL_Log("SDL_SetWindowFullscreen failed: %s", SDL_GetError());
         isFullscreen_ = !isFullscreen_;
     }
-}
-
-uint16_t Game::parsePortOrDefault(const std::string& text, uint16_t fallback) const {
-    if (text.empty()) {
-        return fallback;
-    }
-
-    int value = 0;
-    for (char ch : text) {
-        if (ch < '0' || ch > '9') {
-            return fallback;
-        }
-        value = value * 10 + (ch - '0');
-        if (value > 65535) {
-            return fallback;
-        }
-    }
-    if (value <= 0) {
-        return fallback;
-    }
-    return static_cast<uint16_t>(value);
 }
 
 float Game::currentPlayerHeight() const {
@@ -820,12 +571,12 @@ bool Game::hasStandingRoom(const Vec3& feetPos) const {
 }
 
 Vec3 Game::findSpawnPosition() const {
-    const float centerX = static_cast<float>(world_.width()) * kBlockSize * 0.5f;
-    const float centerZ = static_cast<float>(world_.depth()) * kBlockSize * 0.5f;
+    const float centerX = 0.0f;
+    const float centerZ = 0.0f;
     const float topY = static_cast<float>(world_.height()) * kBlockSize - kStandHeight - 0.1f;
     const float bottomY = 0.1f;
 
-    for (int ring = 0; ring <= 6; ++ring) {
+    for (int ring = 0; ring <= 8; ++ring) {
         for (int dz = -ring; dz <= ring; ++dz) {
             for (int dx = -ring; dx <= ring; ++dx) {
                 const float x = centerX + static_cast<float>(dx) * kBlockSize;
@@ -845,117 +596,10 @@ Vec3 Game::findSpawnPosition() const {
     return {centerX, topY, centerZ};
 }
 
-bool Game::windowPointInLogicalRect(int windowX, int windowY, const SDL_Rect& logicalRect) const {
-    int windowW = 0;
-    int windowH = 0;
-    SDL_GetWindowSize(window_, &windowW, &windowH);
-    if (windowW <= 0 || windowH <= 0) {
-        return false;
-    }
-
-    const float scaleX = static_cast<float>(windowW) / static_cast<float>(kLogicalWidth);
-    const float scaleY = static_cast<float>(windowH) / static_cast<float>(kLogicalHeight);
-    const float scale = std::min(scaleX, scaleY);
-    if (scale <= 0.0f) {
-        return false;
-    }
-
-    const SDL_Rect windowRect{
-        static_cast<int>((static_cast<float>(logicalRect.x) * scale) + (static_cast<float>(windowW) - (static_cast<float>(kLogicalWidth) * scale)) * 0.5f),
-        static_cast<int>((static_cast<float>(logicalRect.y) * scale) + (static_cast<float>(windowH) - (static_cast<float>(kLogicalHeight) * scale)) * 0.5f),
-        static_cast<int>(static_cast<float>(logicalRect.w) * scale),
-        static_cast<int>(static_cast<float>(logicalRect.h) * scale),
-    };
-
-    return pointInRect(windowX, windowY, windowRect);
-}
-
-bool Game::isButtonHovered(const Button& button) const {
-    int mouseWindowX = 0;
-    int mouseWindowY = 0;
-    SDL_GetMouseState(&mouseWindowX, &mouseWindowY);
-    return windowPointInLogicalRect(mouseWindowX, mouseWindowY, button.rect);
-}
-
-bool Game::pointInRect(int x, int y, const SDL_Rect& rect) const {
-    return x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
-}
-
-void Game::renderButton(const Button& button, bool hovered) const {
-    const SDL_Color bg = hovered ? SDL_Color{80, 122, 180, 255} : SDL_Color{36, 58, 94, 255};
-    const SDL_Color border = hovered ? SDL_Color{172, 208, 255, 255} : SDL_Color{108, 144, 198, 255};
-
-    SDL_SetRenderDrawColor(renderer_, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(renderer_, &button.rect);
-
-    SDL_SetRenderDrawColor(renderer_, border.r, border.g, border.b, border.a);
-    SDL_RenderDrawRect(renderer_, &button.rect);
-
-    int textScale = 2;
-    int textWidth = 0;
-    for (const char* p = button.label; *p != '\0'; ++p) {
-        textWidth += 6 * textScale;
-    }
-    textWidth -= textScale;
-
-    const int textHeight = 7 * textScale;
-    const int tx = button.rect.x + (button.rect.w - textWidth) / 2;
-    const int ty = button.rect.y + (button.rect.h - textHeight) / 2;
-    drawText(tx, ty, button.label, {242, 246, 252, 255}, textScale);
-}
-
-void Game::renderInputBox(const SDL_Rect& rect, const char* label, const std::string& value, bool active) const {
-    const SDL_Color bg = active ? SDL_Color{28, 50, 84, 255} : SDL_Color{20, 36, 62, 255};
-    const SDL_Color border = active ? SDL_Color{165, 206, 255, 255} : SDL_Color{100, 132, 175, 255};
-
-    SDL_SetRenderDrawColor(renderer_, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(renderer_, &rect);
-
-    SDL_SetRenderDrawColor(renderer_, border.r, border.g, border.b, border.a);
-    SDL_RenderDrawRect(renderer_, &rect);
-
-    drawText(rect.x - 24, rect.y + 6, label, {190, 208, 226, 255}, 1);
-    drawText(rect.x + 4, rect.y + 5, value.c_str(), {236, 244, 252, 255}, 1);
-}
-
-void Game::drawText(int x, int y, const char* text, SDL_Color color, int scale) const {
-    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
-
-    int cursorX = x;
-    for (const char* p = text; *p != '\0'; ++p) {
-        const auto glyph = glyphFor(*p);
-
-        for (int row = 0; row < 7; ++row) {
-            for (int col = 0; col < 5; ++col) {
-                if ((glyph[row] >> (4 - col)) & 1) {
-                    SDL_Rect pixel{cursorX + col * scale, y + row * scale, scale, scale};
-                    SDL_RenderFillRect(renderer_, &pixel);
-                }
-            }
-        }
-
-        cursorX += 6 * scale;
-    }
-}
-
-const char* Game::modeLabel() const {
-    switch (mode_) {
-        case PlayMode::SinglePlayer:
-            return "MODE: SINGLE PLAYER";
-        case PlayMode::Host:
-            return "MODE: HOST";
-        case PlayMode::Join:
-            return "MODE: JOIN";
-    }
-    return "MODE: SINGLE PLAYER";
-}
-
 void Game::cleanup() {
-    network_.disconnect();
-    softwareRenderer_.reset();
-    if (renderer_) {
-        SDL_DestroyRenderer(renderer_);
-        renderer_ = nullptr;
+    if (glContext_) {
+        SDL_GL_DeleteContext(glContext_);
+        glContext_ = nullptr;
     }
     if (window_) {
         SDL_DestroyWindow(window_);
