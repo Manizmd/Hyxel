@@ -44,6 +44,8 @@ constexpr float kMaxFallSpeed = 3.8f;
 constexpr float kLegTurnStartDegrees = 28.0f;
 constexpr float kLegTurnAlignSpeed = 6.0f;
 constexpr float kBreathBaseRateHz = 0.85f;
+constexpr float kCrouchAnimDrop = 0.18f;
+constexpr float kCrouchAnimEase = 10.0f;
 constexpr int kClimbStepVoxels = 6;
 constexpr uint16_t kLocalPort = 25565;
 
@@ -65,7 +67,91 @@ struct NetPlayerPacket {
     float legPhase;
     float turnStepPhase;
     uint8_t grounded;
+    uint8_t crouched;
+    char name[16];
 };
+
+bool projectToScreen(const Vec3& worldPos, const Player& camera, int w, int h, float& outX, float& outY) {
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    const Vec3 rel = worldPos - camera.position;
+    const float cosYaw = std::cos(-camera.yaw);
+    const float sinYaw = std::sin(-camera.yaw);
+    const float x1 = cosYaw * rel.x - sinYaw * rel.z;
+    const float z1 = sinYaw * rel.x + cosYaw * rel.z;
+    const float cosPitch = std::cos(-camera.pitch);
+    const float sinPitch = std::sin(-camera.pitch);
+    const float y2 = cosPitch * rel.y + sinPitch * z1;
+    const float z2 = -sinPitch * rel.y + cosPitch * z1;
+
+    const float nearPlane = 0.05f;
+    if (z2 >= -nearPlane) {
+        return false;
+    }
+    const float fovY = 1.0f;
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const float f = 1.0f / std::tan(fovY * 0.5f);
+    const float wClip = -z2;
+    const float xNdc = (x1 * f / aspect) / wClip;
+    const float yNdc = (y2 * f) / wClip;
+    if (xNdc < -1.2f || xNdc > 1.2f || yNdc < -1.2f || yNdc > 1.2f) {
+        return false;
+    }
+    outX = (xNdc * 0.5f + 0.5f) * static_cast<float>(w);
+    outY = (1.0f - (yNdc * 0.5f + 0.5f)) * static_cast<float>(h);
+    return true;
+}
+
+void multiplyMatVec(const float m[16], const float v[4], float out[4]) {
+    out[0] = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3];
+    out[1] = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3];
+    out[2] = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3];
+    out[3] = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3];
+}
+
+bool projectToScreenWithMatrices(const Vec3& worldPos, const float proj[16], const float mv[16],
+                                 int w, int h, float& outX, float& outY) {
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    const float v[4] = {worldPos.x, worldPos.y, worldPos.z, 1.0f};
+    float eye[4];
+    float clip[4];
+    multiplyMatVec(mv, v, eye);
+    multiplyMatVec(proj, eye, clip);
+    if (std::fabs(clip[3]) < 1e-6f) {
+        return false;
+    }
+    const float ndcX = clip[0] / clip[3];
+    const float ndcY = clip[1] / clip[3];
+    const float ndcZ = clip[2] / clip[3];
+    if (ndcZ < -1.0f || ndcZ > 1.0f) {
+        return false;
+    }
+    outX = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
+    outY = (1.0f - (ndcY * 0.5f + 0.5f)) * static_cast<float>(h);
+    return true;
+}
+
+std::string defaultPlayerName() {
+    const char* name = std::getenv("HYXEL_PLAYER_NAME");
+    if (name == nullptr || name[0] == '\0') {
+        name = std::getenv("USER");
+    }
+    if (name == nullptr || name[0] == '\0') {
+        name = std::getenv("USERNAME");
+    }
+    if (name == nullptr || name[0] == '\0') {
+        return "PLAYER";
+    }
+    std::string result{name};
+    constexpr std::size_t kMaxNameLength = 16;
+    if (result.size() > kMaxNameLength) {
+        result.resize(kMaxNameLength);
+    }
+    return result;
+}
 
 std::array<uint8_t, 7> glyphFor(char c) {
     switch (static_cast<unsigned char>(std::toupper(c))) {
@@ -415,9 +501,55 @@ float angleDelta(float from, float to) {
     return d;
 }
 
+class BodyRenderer {
+  public:
+    static void drawTorsoAndHead(const Vec3& basePos, float breathBodyYOffset, float crouchAmount,
+                                 const Vec3& torsoRight, const Vec3& up, const Vec3& torsoForward,
+                                 float headYaw, float headPitch) {
+        const float crouchDrop = kCrouchAnimDrop * crouchAmount;
+        const float torsoY = basePos.y + 0.74f + breathBodyYOffset - crouchDrop * 1.05f;
+        const float torsoHalfHeight = 0.16f;
+        const float torsoHalfW = 0.072f;
+        const float torsoHalfD = 0.046f;
+        const float bend = std::clamp(crouchAmount, 0.0f, 1.0f) * 0.35f;
+
+        glColor3f(0.82f, 0.24f, 0.24f);
+        const Vec3 lowerCenter{basePos.x, torsoY - torsoHalfHeight * 0.35f, basePos.z};
+        drawOrientedBox(lowerCenter, torsoRight, up, torsoForward, torsoHalfW, torsoHalfHeight * 0.65f, torsoHalfD);
+
+        const Vec3 upperPivot{basePos.x, torsoY + torsoHalfHeight * 0.10f, basePos.z};
+        const Vec3 bendForward = normalize(torsoForward * std::cos(bend) + up * -std::sin(bend));
+        const Vec3 bendUp = normalize(cross(torsoRight, bendForward));
+        const Vec3 upperCenter = upperPivot + bendUp * (torsoHalfHeight * 0.45f);
+        drawOrientedBox(upperCenter, torsoRight, bendUp, bendForward, torsoHalfW, torsoHalfHeight * 0.55f, torsoHalfD);
+
+        glColor3f(0.90f, 0.78f, 0.66f);
+        const Vec3 neckBase = upperCenter + bendUp * (torsoHalfHeight * 0.55f);
+        const Vec3 neckTop = neckBase + bendUp * 0.065f;
+        drawSegmentBox(neckBase, neckTop, torsoRight, 0.018f, 0.018f);
+
+        const Vec3 headLookForward = normalize(Vec3{
+            -std::sin(headYaw) * std::cos(headPitch),
+            std::sin(headPitch),
+            -std::cos(headYaw) * std::cos(headPitch),
+        });
+        Vec3 headRight = normalize(cross(headLookForward, up));
+        if (length(headRight) < 1e-4f) {
+            headRight = torsoRight;
+        }
+        Vec3 headUp = normalize(cross(headRight, headLookForward));
+        if (length(headUp) < 1e-4f) {
+            headUp = up;
+        }
+        drawOrientedBox(neckTop + headUp * 0.058f, headRight, headUp, headLookForward, 0.062f, 0.070f, 0.062f);
+    }
+};
+
 } // namespace
 
-Game::Game() : world_(64, 160, 64), renderer_(kBlockSize) {}
+Game::Game() : world_(64, 160, 64), renderer_(kBlockSize) {
+    playerName_ = defaultPlayerName();
+}
 
 Game::~Game() {
     cleanup();
@@ -524,6 +656,8 @@ void Game::processInput(float dt) {
                 remoteVisible_ = false;
                 scene_ = Scene::MainMenu;
                 setMouseCaptured(false);
+                activeInput_ = InputField::None;
+                setTextInputActive(false);
                 continue;
             }
             if (scene_ == Scene::InGame && event.key.keysym.sym == SDLK_n) {
@@ -539,10 +673,14 @@ void Game::processInput(float dt) {
 
             if (scene_ == Scene::PlayMenu && event.key.keysym.sym == SDLK_ESCAPE) {
                 scene_ = Scene::MainMenu;
+                activeInput_ = InputField::None;
+                setTextInputActive(false);
                 continue;
             }
             if (scene_ == Scene::SettingsMenu && event.key.keysym.sym == SDLK_ESCAPE) {
                 scene_ = Scene::MainMenu;
+                activeInput_ = InputField::None;
+                setTextInputActive(false);
                 continue;
             }
             if ((scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu) && event.key.keysym.sym == SDLK_ESCAPE) {
@@ -551,10 +689,18 @@ void Game::processInput(float dt) {
                 setTextInputActive(false);
                 continue;
             }
+            if (scene_ == Scene::MainMenu && activeInput_ == InputField::PlayerName && event.key.keysym.sym == SDLK_ESCAPE) {
+                activeInput_ = InputField::None;
+                setTextInputActive(false);
+                continue;
+            }
 
-            if ((scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu) && event.key.keysym.sym == SDLK_BACKSPACE) {
+            if ((scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu || scene_ == Scene::MainMenu) &&
+                event.key.keysym.sym == SDLK_BACKSPACE) {
                 std::string* target = nullptr;
-                if (activeInput_ == InputField::HostPort) {
+                if (activeInput_ == InputField::PlayerName) {
+                    target = &playerName_;
+                } else if (activeInput_ == InputField::HostPort) {
                     target = &hostPortInput_;
                 } else if (activeInput_ == InputField::JoinIp) {
                     target = &joinIpInput_;
@@ -568,9 +714,12 @@ void Game::processInput(float dt) {
             }
         }
 
-        if ((scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu) && event.type == SDL_TEXTINPUT) {
+        if ((scene_ == Scene::HostMenu || scene_ == Scene::JoinMenu || scene_ == Scene::MainMenu) &&
+            event.type == SDL_TEXTINPUT) {
             std::string* target = nullptr;
-            if (activeInput_ == InputField::HostPort) {
+            if (activeInput_ == InputField::PlayerName) {
+                target = &playerName_;
+            } else if (activeInput_ == InputField::HostPort) {
                 target = &hostPortInput_;
             } else if (activeInput_ == InputField::JoinIp) {
                 target = &joinIpInput_;
@@ -581,7 +730,13 @@ void Game::processInput(float dt) {
             if (target) {
                 for (const char* p = event.text.text; *p != '\0'; ++p) {
                     const char ch = *p;
-                    if (activeInput_ == InputField::JoinIp) {
+                    if (activeInput_ == InputField::PlayerName) {
+                        const unsigned char uch = static_cast<unsigned char>(ch);
+                        const bool ok = std::isalnum(uch) || ch == ' ' || ch == '_' || ch == '-';
+                        if (ok && target->size() < 16) {
+                            target->push_back(ch);
+                        }
+                    } else if (activeInput_ == InputField::JoinIp) {
                         if (((ch >= '0' && ch <= '9') || ch == '.') && target->size() < 21) {
                             target->push_back(ch);
                         }
@@ -641,21 +796,51 @@ void Game::processInput(float dt) {
                 Button play{w * 0.5f - 120.0f, h * 0.5f - 30.0f, 240.0f, 46.0f, "PLAY"};
                 Button quit{w * 0.5f - 120.0f, h * 0.5f + 28.0f, 240.0f, 46.0f, "QUIT"};
                 Button settings{w * 0.5f - 120.0f, h * 0.5f + 86.0f, 240.0f, 46.0f, "SETTINGS"};
-                if (isPointInButton(mx, my, play)) {
+                Button playerNameBox{24.0f, static_cast<float>(h) - 58.0f, 260.0f, 34.0f, ""};
+                if (isPointInButton(mx, my, playerNameBox)) {
+                    activeInput_ = InputField::PlayerName;
+                    setTextInputActive(true);
+                } else if (isPointInButton(mx, my, play)) {
                     scene_ = Scene::PlayMenu;
+                    activeInput_ = InputField::None;
+                    setTextInputActive(false);
                 } else if (isPointInButton(mx, my, quit)) {
                     running_ = false;
+                    activeInput_ = InputField::None;
+                    setTextInputActive(false);
                 } else if (isPointInButton(mx, my, settings)) {
                     scene_ = Scene::SettingsMenu;
+                    activeInput_ = InputField::None;
+                    setTextInputActive(false);
+                } else {
+                    if (activeInput_ == InputField::PlayerName) {
+                        activeInput_ = InputField::None;
+                        setTextInputActive(false);
+                    }
                 }
             } else if (scene_ == Scene::PlayMenu) {
                 Button single{w * 0.5f - 140.0f, h * 0.5f - 62.0f, 280.0f, 42.0f, "SINGLE PLAYER"};
-                Button host{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "HOST"};
-                Button join{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "JOIN"};
-                Button back{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "BACK"};
+                Button quick{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "QUICK LOCAL TEST"};
+                Button host{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "HOST"};
+                Button join{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "JOIN"};
+                Button back{w * 0.5f - 140.0f, h * 0.5f + 146.0f, 280.0f, 42.0f, "BACK"};
 
                 if (isPointInButton(mx, my, single)) {
                     startGame(PlayMode::SinglePlayer);
+                } else if (isPointInButton(mx, my, quick)) {
+                    hostPortInput_ = std::to_string(kLocalPort);
+                    joinIpInput_ = "127.0.0.1";
+                    joinPortInput_ = std::to_string(kLocalPort);
+                    const uint16_t port = parsePortOrDefault(hostPortInput_, kLocalPort);
+                    if (network_.startHost(port)) {
+                        hostStatus_ = "WAITING FOR CLIENT";
+                        startGame(PlayMode::Host);
+                    } else {
+                        hostStatus_ = network_.status();
+                        scene_ = Scene::HostMenu;
+                        activeInput_ = InputField::HostPort;
+                        setTextInputActive(false);
+                    }
                 } else if (isPointInButton(mx, my, host)) {
                     scene_ = Scene::HostMenu;
                     activeInput_ = InputField::HostPort;
@@ -781,6 +966,11 @@ void Game::processInput(float dt) {
         isCrouching_ = true;
     } else if (isCrouching_ && hasStandingRoom(player_.position)) {
         isCrouching_ = false;
+    }
+    {
+        const float target = isCrouching_ ? 1.0f : 0.0f;
+        const float alpha = std::clamp(dt * kCrouchAnimEase, 0.0f, 1.0f);
+        crouchAmount_ += (target - crouchAmount_) * alpha;
     }
 
     const float baseMoveSpeed = isCrouching_ ? kCrouchMoveSpeed : kMoveSpeed;
@@ -1244,6 +1434,8 @@ void Game::update(float dt) {
     syncMultiplayer();
 
     if (remoteVisible_ && hasRemoteTarget_) {
+        const float crouchAlpha = std::clamp(dt * 9.0f, 0.0f, 1.0f);
+        remoteCrouchAmount_ += (remoteCrouchTarget_ - remoteCrouchAmount_) * crouchAlpha;
         const float alpha = 1.0f - std::exp(-dt * 14.0f);
         remotePlayer_.position += (remoteTargetPosition_ - remotePlayer_.position) * alpha;
         // Grounded remote players should not keep delayed/interpolated vertical offset.
@@ -1649,9 +1841,48 @@ void Game::renderMainMenu(int w, int h) {
     Button play{w * 0.5f - 120.0f, h * 0.5f - 30.0f, 240.0f, 46.0f, "PLAY"};
     Button quit{w * 0.5f - 120.0f, h * 0.5f + 28.0f, 240.0f, 46.0f, "QUIT"};
     Button settings{w * 0.5f - 120.0f, h * 0.5f + 86.0f, 240.0f, 46.0f, "SETTINGS"};
+    const float playerBoxX = 24.0f;
+    const float playerBoxY = std::max(24.0f, static_cast<float>(h) - 72.0f);
+    Button playerNameBox{playerBoxX, playerBoxY, 260.0f, 40.0f, ""};
 
     begin2D(w, h);
     drawText2D(w * 0.5f - 80.0f, h * 0.28f, "HYXEL", 5.0f, 0.92f, 0.95f, 1.0f);
+    const bool nameHover = activeInput_ == InputField::PlayerName || isButtonHovered(playerNameBox);
+    glColor3f(nameHover ? 0.20f : 0.14f, nameHover ? 0.28f : 0.20f, nameHover ? 0.40f : 0.32f);
+    glBegin(GL_QUADS);
+    glVertex2f(playerNameBox.x, playerNameBox.y);
+    glVertex2f(playerNameBox.x + playerNameBox.w, playerNameBox.y);
+    glVertex2f(playerNameBox.x + playerNameBox.w, playerNameBox.y + playerNameBox.h);
+    glVertex2f(playerNameBox.x, playerNameBox.y + playerNameBox.h);
+    glEnd();
+    glColor3f(nameHover ? 0.86f : 0.70f, nameHover ? 0.92f : 0.78f, nameHover ? 0.98f : 0.88f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(playerNameBox.x, playerNameBox.y);
+    glVertex2f(playerNameBox.x + playerNameBox.w, playerNameBox.y);
+    glVertex2f(playerNameBox.x + playerNameBox.w, playerNameBox.y + playerNameBox.h);
+    glVertex2f(playerNameBox.x, playerNameBox.y + playerNameBox.h);
+    glEnd();
+    const float nameLabelY = std::max(6.0f, playerNameBox.y - 18.0f);
+    drawText2D(playerNameBox.x, nameLabelY, "PLAYER NAME", 1.4f, 0.86f, 0.90f, 0.96f);
+    const char* displayName = playerName_.empty() ? "PLAYER" : playerName_.c_str();
+    const float nameScale = 1.8f;
+    const float nameX = playerNameBox.x + 10.0f;
+    const float nameY = playerNameBox.y + 10.0f;
+    drawText2D(nameX, nameY, displayName, nameScale, 0.95f, 0.97f, 1.0f);
+    if (activeInput_ == InputField::PlayerName) {
+        const int len = static_cast<int>(std::strlen(displayName));
+        const float textWidth = (static_cast<float>(len) * 6.0f - 1.0f) * nameScale;
+        const float caretX = nameX + std::max(0.0f, textWidth) + 2.0f;
+        if ((SDL_GetTicks() / 450) % 2 == 0) {
+            glColor3f(0.95f, 0.97f, 1.0f);
+            glBegin(GL_QUADS);
+            glVertex2f(caretX, nameY);
+            glVertex2f(caretX + 2.0f, nameY);
+            glVertex2f(caretX + 2.0f, nameY + 12.0f);
+            glVertex2f(caretX, nameY + 12.0f);
+            glEnd();
+        }
+    }
     renderButton(play, isButtonHovered(play));
     renderButton(quit, isButtonHovered(quit));
     renderButton(settings, isButtonHovered(settings));
@@ -1660,13 +1891,15 @@ void Game::renderMainMenu(int w, int h) {
 
 void Game::renderPlayMenu(int w, int h) {
     Button single{w * 0.5f - 140.0f, h * 0.5f - 62.0f, 280.0f, 42.0f, "SINGLE PLAYER"};
-    Button host{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "HOST"};
-    Button join{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "JOIN"};
-    Button back{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "BACK"};
+    Button quick{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 280.0f, 42.0f, "QUICK LOCAL TEST"};
+    Button host{w * 0.5f - 140.0f, h * 0.5f + 42.0f, 280.0f, 42.0f, "HOST"};
+    Button join{w * 0.5f - 140.0f, h * 0.5f + 94.0f, 280.0f, 42.0f, "JOIN"};
+    Button back{w * 0.5f - 140.0f, h * 0.5f + 146.0f, 280.0f, 42.0f, "BACK"};
 
     begin2D(w, h);
     drawText2D(w * 0.5f - 140.0f, h * 0.24f, "PLAY MODE", 3.0f, 0.92f, 0.95f, 1.0f);
     renderButton(single, isButtonHovered(single));
+    renderButton(quick, isButtonHovered(quick));
     renderButton(host, isButtonHovered(host));
     renderButton(join, isButtonHovered(join));
     renderButton(back, isButtonHovered(back));
@@ -1928,7 +2161,8 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
         bodyForward = faceForward;
     }
     const Vec3 bodyRight = normalize(cross(bodyForward, up));
-    const Vec3 pelvis{player_.position.x, player_.position.y + 0.63f + breathBodyYOffset_, player_.position.z};
+    const float crouchDrop = kCrouchAnimDrop * crouchAmount_;
+    const Vec3 pelvis{player_.position.x, player_.position.y + 0.63f + breathBodyYOffset_ - crouchDrop, player_.position.z};
 
     const float walkIntensity = std::clamp(localMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
     const Vec3 gaitDir = normalize(localFootDir_); // step travel direction
@@ -1955,8 +2189,8 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
     const Vec3 torsoForward = bodyForward;
     const Vec3 torsoRight = bodyRight;
     const float hipOffset = 0.045f;
-    const float thighLen = 0.31f;
-    const float shinLen = 0.31f;
+    const float thighLen = 0.31f * (1.0f - 0.18f * crouchAmount_);
+    const float shinLen = 0.31f * (1.0f - 0.18f * crouchAmount_);
     const float footLen = 0.11f;
     const float footH = 0.035f;
     const float baseFootForward = 0.010f;
@@ -1970,7 +2204,7 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
     const float rightGround = sampleSurfaceY(world_, kBlockSize, rightFootXZ.x, rightFootXZ.z, player_.position.y);
     const float groundDelta = std::clamp(rightGround - leftGround, -0.12f, 0.12f);
     const float avgGround = 0.5f * (leftGround + rightGround);
-    const float pelvisBaseY = player_.position.y + 0.63f + breathBodyYOffset_;
+    const float pelvisBaseY = player_.position.y + 0.63f + breathBodyYOffset_ - crouchDrop;
     const float pelvisY = std::max(pelvisBaseY - 0.03f, avgGround + (thighLen + shinLen) - 0.02f);
     const Vec3 pelvisSynced{pelvis.x, pelvisY, pelvis.z};
 
@@ -2057,15 +2291,25 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
     drawLeg(1.0f, 3.1415926f);
 
     // First-person self render: draw the whole body except the head.
-    const float torsoY = player_.position.y + 0.74f + breathBodyYOffset_;
+    const float torsoY = player_.position.y + 0.74f + breathBodyYOffset_ - crouchDrop * 1.05f;
     const float torsoHalfHeight = 0.16f;
+    const float torsoHalfW = 0.072f;
+    const float torsoHalfD = 0.046f;
+    const float bend = std::clamp(crouchAmount_, 0.0f, 1.0f) * 0.35f;
+
     glColor3f(0.82f, 0.24f, 0.24f);
-    drawOrientedBox(Vec3{player_.position.x, torsoY, player_.position.z}, torsoRight, up, torsoForward, 0.072f, torsoHalfHeight,
-                    0.046f);
+    const Vec3 lowerCenter{player_.position.x, torsoY - torsoHalfHeight * 0.35f, player_.position.z};
+    drawOrientedBox(lowerCenter, torsoRight, up, torsoForward, torsoHalfW, torsoHalfHeight * 0.65f, torsoHalfD);
+
+    const Vec3 upperPivot{player_.position.x, torsoY + torsoHalfHeight * 0.10f, player_.position.z};
+    const Vec3 bendForward = normalize(torsoForward * std::cos(bend) + up * -std::sin(bend));
+    const Vec3 bendUp = normalize(cross(torsoRight, bendForward));
+    const Vec3 upperCenter = upperPivot + bendUp * (torsoHalfHeight * 0.45f);
+    drawOrientedBox(upperCenter, torsoRight, bendUp, bendForward, torsoHalfW, torsoHalfHeight * 0.55f, torsoHalfD);
 
     glColor3f(0.90f, 0.78f, 0.66f);
-    const Vec3 neckBase{player_.position.x, torsoY + torsoHalfHeight, player_.position.z};
-    const Vec3 neckTop = neckBase + up * 0.065f;
+    const Vec3 neckBase = upperCenter + bendUp * (torsoHalfHeight * 0.55f);
+    const Vec3 neckTop = neckBase + bendUp * 0.065f;
     drawSegmentBox(neckBase, neckTop, torsoRight, 0.018f, 0.018f);
     auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
         const float armBreath = std::sin(breathPhase_ + armSwingPhase) * 0.003f;
@@ -2127,6 +2371,11 @@ void Game::renderLocalPlayerThirdPerson(const Player& camera, int w, int h) cons
     glRotatef(-camera.yaw * 57.2958f, 0.0f, 1.0f, 0.0f);
     glTranslatef(-camera.position.x, -camera.position.y, -camera.position.z);
 
+    float projMat[16];
+    float mvMat[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, projMat);
+    glGetFloatv(GL_MODELVIEW_MATRIX, mvMat);
+
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
 
@@ -2136,6 +2385,7 @@ void Game::renderLocalPlayerThirdPerson(const Player& camera, int w, int h) cons
     if (length(bodyForward) < 1e-4f) {
         bodyForward = faceForward;
     }
+
     const Vec3 bodyRight = normalize(cross(bodyForward, up));
     const Vec3 pelvis{player_.position.x, player_.position.y + 0.63f + breathBodyYOffset_, player_.position.z};
 
@@ -2262,30 +2512,10 @@ void Game::renderLocalPlayerThirdPerson(const Player& camera, int w, int h) cons
     drawLeg(-1.0f, 0.0f);
     drawLeg(1.0f, 3.1415926f);
 
-    const float torsoY = player_.position.y + 0.74f + breathBodyYOffset_;
+    BodyRenderer::drawTorsoAndHead(player_.position, breathBodyYOffset_, crouchAmount_,
+                                   torsoRight, up, torsoForward, player_.yaw, player_.pitch);
+    const float torsoY = player_.position.y + 0.74f + breathBodyYOffset_ - (kCrouchAnimDrop * crouchAmount_) * 1.05f;
     const float torsoHalfHeight = 0.16f;
-    glColor3f(0.82f, 0.24f, 0.24f);
-    drawOrientedBox(Vec3{player_.position.x, torsoY, player_.position.z}, torsoRight, up, torsoForward, 0.072f, torsoHalfHeight,
-                    0.046f);
-
-    glColor3f(0.90f, 0.78f, 0.66f);
-    const Vec3 neckBase{player_.position.x, torsoY + torsoHalfHeight, player_.position.z};
-    const Vec3 neckTop = neckBase + up * 0.065f;
-    drawSegmentBox(neckBase, neckTop, torsoRight, 0.018f, 0.018f);
-    const Vec3 headLookForward = normalize(Vec3{
-        -std::sin(player_.yaw) * std::cos(player_.pitch),
-        std::sin(player_.pitch),
-        -std::cos(player_.yaw) * std::cos(player_.pitch),
-    });
-    Vec3 headRight = normalize(cross(headLookForward, up));
-    if (length(headRight) < 1e-4f) {
-        headRight = torsoRight;
-    }
-    Vec3 headUp = normalize(cross(headRight, headLookForward));
-    if (length(headUp) < 1e-4f) {
-        headUp = up;
-    }
-    drawOrientedBox(neckTop + headUp * 0.058f, headRight, headUp, headLookForward, 0.062f, 0.070f, 0.062f);
 
     auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
         const float armBreath = std::sin(breathPhase_ + armSwingPhase) * 0.003f;
@@ -2350,6 +2580,11 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     glRotatef(-camera.yaw * 57.2958f, 0.0f, 1.0f, 0.0f);
     glTranslatef(-camera.position.x, -camera.position.y, -camera.position.z);
 
+    float projMat[16];
+    float mvMat[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, projMat);
+    glGetFloatv(GL_MODELVIEW_MATRIX, mvMat);
+
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
 
@@ -2385,10 +2620,11 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     }
     renderPos.y = renderFeetY;
 
+    const float crouchDrop = kCrouchAnimDrop * remoteCrouchAmount_;
     const float hipWidth = 0.045f;
-    const float hipY = renderPos.y + 0.63f + remoteBreathBodyYOffset_;
-    const float thighLen = 0.31f;
-    const float shinLen = 0.31f;
+    const float hipY = renderPos.y + 0.63f + remoteBreathBodyYOffset_ - crouchDrop;
+    const float thighLen = 0.31f * (1.0f - 0.18f * remoteCrouchAmount_);
+    const float shinLen = 0.31f * (1.0f - 0.18f * remoteCrouchAmount_);
     const float footLen = 0.11f;
     const float footH = 0.035f;
     const float walkIntensity = std::clamp(remoteMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
@@ -2510,35 +2746,10 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
         drawOrientedBox(footCenter, footRight, footUp, footForward, 0.030f, footH * 0.5f, footLen * 0.5f); // foot
     };
 
-    // Pelvis/body anchor so leg hitboxes have a clear parent volume.
-    glColor3f(0.82f, 0.24f, 0.24f);
-    const float torsoY = renderPos.y + 0.74f + remoteBreathBodyYOffset_;
+    BodyRenderer::drawTorsoAndHead(renderPos, remoteBreathBodyYOffset_, remoteCrouchAmount_,
+                                   renderBodyRight, up, renderBodyForward, remotePlayer_.yaw, remotePlayer_.pitch);
+    const float torsoY = renderPos.y + 0.74f + remoteBreathBodyYOffset_ - (kCrouchAnimDrop * remoteCrouchAmount_) * 1.05f;
     const float torsoHalfHeight = 0.16f;
-    drawOrientedBox(Vec3{renderPos.x, torsoY, renderPos.z}, renderBodyRight, up, renderBodyForward, 0.072f, torsoHalfHeight,
-                    0.046f);
-
-    // Neck
-    glColor3f(0.90f, 0.78f, 0.66f);
-    const Vec3 neckBase{renderPos.x, torsoY + torsoHalfHeight, renderPos.z};
-    const Vec3 neckTop = neckBase + up * 0.065f;
-    drawSegmentBox(neckBase, neckTop, renderBodyRight, 0.018f, 0.018f);
-    // Head
-    glColor3f(0.90f, 0.78f, 0.66f);
-    const Vec3 headLookForward = normalize(Vec3{
-        -std::sin(remotePlayer_.yaw) * std::cos(remotePlayer_.pitch),
-        std::sin(remotePlayer_.pitch),
-        -std::cos(remotePlayer_.yaw) * std::cos(remotePlayer_.pitch),
-    });
-    Vec3 headRight = normalize(cross(headLookForward, up));
-    if (length(headRight) < 1e-4f) {
-        headRight = renderBodyRight;
-    }
-    Vec3 headUp = normalize(cross(headRight, headLookForward));
-    if (length(headUp) < 1e-4f) {
-        headUp = up;
-    }
-    const Vec3 headCenter = neckTop + headUp * 0.058f;
-    drawOrientedBox(headCenter, headRight, headUp, headLookForward, 0.062f, 0.070f, 0.062f);
 
     auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
         const float armBreath = std::sin(remoteBreathPhase_ + armSwingPhase) * 0.003f;
@@ -2575,6 +2786,66 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
 
     solveLeg(-1.0f, 0.0f, 0.88f, 0.26f, 0.26f);
     solveLeg(1.0f, 3.1415926f, 0.94f, 0.30f, 0.30f);
+
+    const float bend = std::clamp(remoteCrouchAmount_, 0.0f, 1.0f) * 0.35f;
+    const Vec3 bendForward = normalize(renderBodyForward * std::cos(bend) + up * -std::sin(bend));
+    const Vec3 bendUp = normalize(cross(renderBodyRight, bendForward));
+    const Vec3 upperPivot{renderPos.x, torsoY + torsoHalfHeight * 0.10f, renderPos.z};
+    const Vec3 upperCenter = upperPivot + bendUp * (torsoHalfHeight * 0.45f);
+    const Vec3 neckTop = upperCenter + bendUp * (torsoHalfHeight * 0.55f + 0.065f);
+    const Vec3 headLookForward = normalize(Vec3{
+        -std::sin(remotePlayer_.yaw) * std::cos(remotePlayer_.pitch),
+        std::sin(remotePlayer_.pitch),
+        -std::cos(remotePlayer_.yaw) * std::cos(remotePlayer_.pitch),
+    });
+    Vec3 headRight = normalize(cross(headLookForward, up));
+    if (length(headRight) < 1e-4f) {
+        headRight = renderBodyRight;
+    }
+    Vec3 headUp = normalize(cross(headRight, headLookForward));
+    if (length(headUp) < 1e-4f) {
+        headUp = up;
+    }
+    const Vec3 nameWorldPos = neckTop + headUp * (0.058f + 0.070f + 0.02f);
+
+    // Debug: mark computed name anchor in world space.
+    glColor3f(0.10f, 1.0f, 0.20f);
+    drawOrientedBox(nameWorldPos, headRight, headUp, headLookForward, 0.015f, 0.015f, 0.015f);
+    float nameScreenX = 0.0f;
+    float nameScreenY = 0.0f;
+    if (projectToScreenWithMatrices(nameWorldPos, projMat, mvMat, w, h, nameScreenX, nameScreenY)) {
+        const char* nameText = remotePlayerName_.empty() ? "PLAYER" : remotePlayerName_.c_str();
+        const float scale = 1.6f;
+        const int len = static_cast<int>(std::strlen(nameText));
+        const float textWidth = (static_cast<float>(len) * 6.0f - 1.0f) * scale;
+        const float pad = 4.0f;
+        const float boxW = textWidth + pad * 2.0f;
+        const float boxH = 14.0f + pad * 2.0f;
+        const float boxX = nameScreenX - boxW * 0.5f;
+        const float boxY = nameScreenY - boxH - 4.0f;
+        begin2D(w, h);
+        glColor3f(0.10f, 0.14f, 0.22f);
+        glBegin(GL_QUADS);
+        glVertex2f(boxX, boxY);
+        glVertex2f(boxX + boxW, boxY);
+        glVertex2f(boxX + boxW, boxY + boxH);
+        glVertex2f(boxX, boxY + boxH);
+        glEnd();
+        glColor3f(0.78f, 0.84f, 0.94f);
+        glBegin(GL_LINE_LOOP);
+        glVertex2f(boxX, boxY);
+        glVertex2f(boxX + boxW, boxY);
+        glVertex2f(boxX + boxW, boxY + boxH);
+        glVertex2f(boxX, boxY + boxH);
+        glEnd();
+        glColor3f(0.78f, 0.84f, 0.94f);
+        glBegin(GL_LINES);
+        glVertex2f(nameScreenX, boxY + boxH);
+        glVertex2f(nameScreenX, nameScreenY + 2.0f);
+        glEnd();
+        drawText2D(boxX + pad, boxY + pad, nameText, scale, 0.95f, 0.97f, 1.0f);
+        end2D();
+    }
 }
 
 void Game::syncMultiplayer() {
@@ -2612,25 +2883,26 @@ void Game::syncMultiplayer() {
         }
     }
 
-    NetPlayerPacket out{
-        player_.position.x,
-        player_.position.y,
-        player_.position.z,
-        sendFeetY,
-        player_.yaw,
-        player_.pitch,
-        localMoveSpeed_,
-        localFrameMoveSpeed_,
-        localFootDir_.x,
-        localFootDir_.y,
-        localFootDir_.z,
-        localLegFacingDir_.x,
-        localLegFacingDir_.y,
-        localLegFacingDir_.z,
-        localLegPhase_,
-        localTurnStepPhase_,
-        static_cast<uint8_t>(isGrounded_ ? 1 : 0),
-    };
+    NetPlayerPacket out{};
+    out.x = player_.position.x;
+    out.y = player_.position.y;
+    out.z = player_.position.z;
+    out.feetY = sendFeetY;
+    out.yaw = player_.yaw;
+    out.pitch = player_.pitch;
+    out.moveSpeed = localMoveSpeed_;
+    out.frameMoveSpeed = localFrameMoveSpeed_;
+    out.footDirX = localFootDir_.x;
+    out.footDirY = localFootDir_.y;
+    out.footDirZ = localFootDir_.z;
+    out.legFacingX = localLegFacingDir_.x;
+    out.legFacingY = localLegFacingDir_.y;
+    out.legFacingZ = localLegFacingDir_.z;
+    out.legPhase = localLegPhase_;
+    out.turnStepPhase = localTurnStepPhase_;
+    out.grounded = static_cast<uint8_t>(isGrounded_ ? 1 : 0);
+    out.crouched = static_cast<uint8_t>(isCrouching_ ? 1 : 0);
+    std::snprintf(out.name, sizeof(out.name), "%s", playerName_.c_str());
     (void)network_.sendData(&out, sizeof(out));
 
     for (;;) {
@@ -2688,6 +2960,8 @@ void Game::syncMultiplayer() {
             remoteTargetYaw_ = in.yaw;
             remoteTargetPitch_ = in.pitch;
             remoteGrounded_ = (in.grounded != 0);
+            remoteCrouchTarget_ = (in.crouched != 0) ? 1.0f : 0.0f;
+            remotePlayerName_ = (in.name[0] != '\0') ? std::string(in.name) : std::string("PLAYER");
             if (!hasRemoteTarget_) {
                 remotePlayer_.position = newPos;
                 remotePlayer_.yaw = in.yaw;

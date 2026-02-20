@@ -44,6 +44,7 @@ class Game {
 
     enum class InputField {
         None,
+        PlayerName,
         HostPort,
         JoinIp,
         JoinPort,
@@ -72,6 +73,8 @@ class Game {
     std::string joinPortInput_ = "25565";
     std::string hostStatus_ = "OFFLINE";
     std::string joinStatus_ = "OFFLINE";
+    std::string playerName_ = "PLAYER";
+    std::string remotePlayerName_ = "PLAYER";
 
     float verticalVelocity_ = 0.0f;
     bool isGrounded_ = false;
@@ -114,6 +117,8 @@ class Game {
     Vec3 remoteLegFacingDir_{0.0f, 0.0f, -1.0f};
     float remoteLegPhase_ = 0.0f;
     float remoteTurnStepPhase_ = 0.0f;
+    float remoteCrouchAmount_ = 0.0f;
+    float remoteCrouchTarget_ = 0.0f;
     Vec3 lastLocalPosition_{0.0f, 0.0f, 0.0f};
     bool hasLastLocalPosition_ = false;
     float localMoveSpeed_ = 0.0f;
@@ -131,6 +136,7 @@ class Game {
     float breathYOffset_ = 0.0f;
     float breathPitchOffset_ = 0.0f;
     float breathBodyYOffset_ = 0.0f;
+    float crouchAmount_ = 0.0f;
     float remoteBreathPhase_ = 1.3f;
     float remoteBreathBodyYOffset_ = 0.0f;
     float streamUpdateAccumulator_ = 0.0f;
