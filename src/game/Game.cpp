@@ -4,28 +4,44 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#ifndef GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX
+#define GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX 0x9048
+#endif
+#ifndef GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX
+#define GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX 0x9049
+#endif
 
 namespace hyxel {
 
 namespace {
 
 constexpr float kBlockSize = 0.015f;
-constexpr float kPlayerRadius = 0.024f;
-constexpr float kStandHeight = 0.72f;
-constexpr float kCrouchHeight = 0.48f;
-constexpr float kStandEyeHeight = 0.62f;
-constexpr float kCrouchEyeHeight = 0.40f;
+constexpr float kPlayerRadius = 0.018f;
+constexpr float kStandHeight = 1.10f;
+constexpr float kCrouchHeight = 0.78f;
+constexpr float kStandEyeHeight = 0.98f;
+constexpr float kCrouchEyeHeight = 0.64f;
 constexpr float kMoveSpeed = 0.92f;
 constexpr float kCrouchMoveSpeed = 0.58f;
+constexpr float kNoClipSpeed = 2.2f;
+constexpr float kNoClipBoostMultiplier = 2.1f;
 constexpr float kJumpSpeed = 1.15f;
 constexpr float kGravity = 2.6f;
 constexpr float kMaxFallSpeed = 3.8f;
-constexpr float kStepHeight = 0.060f;
+constexpr int kMaxClimbSliderVoxels = 8;
 constexpr uint16_t kLocalPort = 25565;
 
 struct NetPlayerPacket {
@@ -80,9 +96,205 @@ std::array<uint8_t, 7> glyphFor(char c) {
     }
 }
 
+int readProcessRssMb() {
+    std::ifstream statm("/proc/self/statm");
+    long totalPages = 0;
+    long residentPages = 0;
+    if (!(statm >> totalPages >> residentPages) || residentPages <= 0) {
+        return -1;
+    }
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        return -1;
+    }
+    const long long bytes = static_cast<long long>(residentPages) * static_cast<long long>(pageSize);
+    return static_cast<int>(bytes / (1024LL * 1024LL));
+}
+
+bool readSystemRamMb(int& usedMb, int& totalMb) {
+    std::ifstream meminfo("/proc/meminfo");
+    if (!meminfo) {
+        return false;
+    }
+
+    std::string key;
+    long long valueKb = 0;
+    std::string unit;
+    long long totalKb = -1;
+    long long availKb = -1;
+    while (meminfo >> key >> valueKb >> unit) {
+        if (key == "MemTotal:") {
+            totalKb = valueKb;
+        } else if (key == "MemAvailable:") {
+            availKb = valueKb;
+        }
+        if (totalKb >= 0 && availKb >= 0) {
+            break;
+        }
+    }
+    if (totalKb <= 0 || availKb < 0) {
+        return false;
+    }
+
+    totalMb = static_cast<int>(totalKb / 1024);
+    usedMb = static_cast<int>((totalKb - availKb) / 1024);
+    return true;
+}
+
+bool readCpuPercents(int& outSystemPct, int& outProcessPct) {
+    outSystemPct = -1;
+    outProcessPct = -1;
+
+    std::ifstream stat("/proc/stat");
+    if (!stat) {
+        return false;
+    }
+
+    std::string cpuLabel;
+    long long user = 0;
+    long long nice = 0;
+    long long system = 0;
+    long long idle = 0;
+    long long iowait = 0;
+    long long irq = 0;
+    long long softirq = 0;
+    long long steal = 0;
+    if (!(stat >> cpuLabel >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal)) {
+        return false;
+    }
+
+    std::ifstream procStat("/proc/self/stat");
+    if (!procStat) {
+        return false;
+    }
+    std::string procLine;
+    std::getline(procStat, procLine);
+    const std::size_t rparen = procLine.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= procLine.size()) {
+        return false;
+    }
+    std::istringstream tail(procLine.substr(rparen + 2));
+    std::vector<std::string> fields;
+    fields.reserve(64);
+    std::string tok;
+    while (tail >> tok) {
+        fields.push_back(tok);
+    }
+    if (fields.size() <= 12) {
+        return false;
+    }
+    const long long procUtime = std::atoll(fields[11].c_str());
+    const long long procStime = std::atoll(fields[12].c_str());
+    const long long procTotal = procUtime + procStime;
+
+    const long long idleAll = idle + iowait;
+    const long long total = user + nice + system + idle + iowait + irq + softirq + steal;
+
+    static long long prevIdleAll = -1;
+    static long long prevTotal = -1;
+    static long long prevProcTotal = -1;
+    if (prevIdleAll < 0 || prevTotal < 0 || prevProcTotal < 0) {
+        prevIdleAll = idleAll;
+        prevTotal = total;
+        prevProcTotal = procTotal;
+        return false;
+    }
+
+    const long long deltaIdle = idleAll - prevIdleAll;
+    const long long deltaTotal = total - prevTotal;
+    const long long deltaProc = procTotal - prevProcTotal;
+    prevIdleAll = idleAll;
+    prevTotal = total;
+    prevProcTotal = procTotal;
+    if (deltaTotal <= 0) {
+        return false;
+    }
+
+    const float busy = 1.0f - static_cast<float>(deltaIdle) / static_cast<float>(deltaTotal);
+    outSystemPct = std::clamp(static_cast<int>(std::round(busy * 100.0f)), 0, 100);
+    const float procPct = static_cast<float>(deltaProc) / static_cast<float>(deltaTotal) * 100.0f;
+    outProcessPct = std::clamp(static_cast<int>(std::round(procPct)), 0, 100);
+    return true;
+}
+
+int readGpuBusyPercent() {
+    int sysfsZeroFallback = -1;
+    for (int card = 0; card < 8; ++card) {
+        const std::string cardPath = "/sys/class/drm/card" + std::to_string(card) + "/";
+        const std::string devicePath = cardPath + "device/";
+        for (const std::string& path : {
+                 devicePath + "gpu_busy_percent",
+                 devicePath + "busy_percent",
+                 cardPath + "gt_busy_percent",
+                 cardPath + "engine/rcs0/busy_percent",
+             }) {
+            std::ifstream in(path);
+            int value = -1;
+            if (in >> value && value >= 0 && value <= 100) {
+                if (value > 0) {
+                    return value;
+                }
+                sysfsZeroFallback = 0;
+            }
+        }
+    }
+    return sysfsZeroFallback;
+}
+
+void queryGpuMemoryMb(int& outUsedMb, int& outTotalMb) {
+    outUsedMb = -1;
+    outTotalMb = -1;
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (!ext) {
+        return;
+    }
+    const std::string extensions(ext);
+    if (extensions.find("GL_NVX_gpu_memory_info") == std::string::npos) {
+        return;
+    }
+
+    GLint totalKb = 0;
+    GLint availKb = 0;
+    glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &totalKb);
+    glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &availKb);
+    if (totalKb <= 0 || availKb < 0) {
+        return;
+    }
+    outTotalMb = totalKb / 1024;
+    outUsedMb = std::max(0, (totalKb - availKb) / 1024);
+}
+
+void formatBytesAuto(long long bytes, char* out, size_t outSize) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit < 4) {
+        value /= 1024.0;
+        ++unit;
+    }
+    if (value >= 100.0 || unit == 0) {
+        std::snprintf(out, outSize, "%.0f%s", value, units[unit]);
+    } else if (value >= 10.0) {
+        std::snprintf(out, outSize, "%.1f%s", value, units[unit]);
+    } else {
+        std::snprintf(out, outSize, "%.2f%s", value, units[unit]);
+    }
+}
+
+void formatBytesReadable(long long bytes, char* out, size_t outSize) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit < 4) {
+        value /= 1024.0;
+        ++unit;
+    }
+    std::snprintf(out, outSize, "%.1f %s", value, units[unit]);
+}
+
 } // namespace
 
-Game::Game() : world_(64, 96, 64), renderer_(kBlockSize) {}
+Game::Game() : world_(64, 160, 64), renderer_(kBlockSize) {}
 
 Game::~Game() {
     cleanup();
@@ -99,8 +311,9 @@ bool Game::initialize() {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, 1);
 
-    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 540,
+    window_ = SDL_CreateWindow("Hyxel", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 854, 480,
                                SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!window_) {
         SDL_Log("SDL_CreateWindow failed: %s", SDL_GetError());
@@ -115,7 +328,7 @@ bool Game::initialize() {
         return false;
     }
 
-    SDL_GL_SetSwapInterval(1);
+    applyVsyncSetting();
 
     world_.generateTerrain();
     applyRenderDistanceSetting();
@@ -128,6 +341,7 @@ int Game::run() {
     uint32_t lastTicks = SDL_GetTicks();
 
     while (running_) {
+        const uint32_t frameStartTicks = SDL_GetTicks();
         const uint32_t currentTicks = SDL_GetTicks();
         float dt = static_cast<float>(currentTicks - lastTicks) / 1000.0f;
         lastTicks = currentTicks;
@@ -135,7 +349,32 @@ int Game::run() {
 
         processInput(dt);
         update(dt);
+
+        const uint64_t renderBegin = SDL_GetPerformanceCounter();
         render();
+        const uint64_t renderEnd = SDL_GetPerformanceCounter();
+        const uint64_t perfFreq = SDL_GetPerformanceFrequency();
+        if (perfFreq > 0) {
+            const double renderMs =
+                static_cast<double>(renderEnd - renderBegin) * 1000.0 / static_cast<double>(perfFreq);
+            if (renderTimeMsAvg_ <= 0.0f) {
+                renderTimeMsAvg_ = static_cast<float>(renderMs);
+            } else {
+                renderTimeMsAvg_ = renderTimeMsAvg_ * 0.88f + static_cast<float>(renderMs) * 0.12f;
+            }
+            gpuUsageEstimatePct_ = std::clamp(static_cast<int>(std::lround((renderTimeMsAvg_ / 16.6f) * 100.0f)), 0, 100);
+        } else {
+            gpuUsageEstimatePct_ = -1;
+        }
+
+        const int fpsLimit = currentFpsLimit();
+        if (fpsLimit > 0) {
+            const uint32_t targetMs = static_cast<uint32_t>(std::max(1, 1000 / fpsLimit));
+            const uint32_t frameMs = SDL_GetTicks() - frameStartTicks;
+            if (frameMs < targetMs) {
+                SDL_Delay(targetMs - frameMs);
+            }
+        }
     }
 
     return 0;
@@ -162,6 +401,12 @@ void Game::processInput(float dt) {
                 remoteVisible_ = false;
                 scene_ = Scene::MainMenu;
                 setMouseCaptured(false);
+                continue;
+            }
+            if (scene_ == Scene::InGame && event.key.keysym.sym == SDLK_n) {
+                noclipEnabled_ = !noclipEnabled_;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = false;
                 continue;
             }
 
@@ -225,20 +470,64 @@ void Game::processInput(float dt) {
         if (scene_ == Scene::InGame && event.type == SDL_MOUSEMOTION) {
             player_.yaw -= static_cast<float>(event.motion.xrel) * 0.0025f;
             player_.pitch -= static_cast<float>(event.motion.yrel) * 0.0020f;
-            player_.pitch = std::clamp(player_.pitch, -1.2f, 1.2f);
+            player_.pitch = std::clamp(player_.pitch, -1.52f, 1.52f);
         }
     }
 
     if (scene_ != Scene::InGame) {
         int mx = 0;
         int my = 0;
+        int w = 1;
+        int h = 1;
+        SDL_GetWindowSize(window_, &w, &h);
         const Uint32 mask = SDL_GetMouseState(&mx, &my);
         const bool leftDown = (mask & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
-        if (leftDown && !leftMouseWasDown_) {
-            int w = 1;
-            int h = 1;
-            SDL_GetWindowSize(window_, &w, &h);
 
+        if (scene_ == Scene::SettingsMenu) {
+            const float sliderX = w * 0.5f - 140.0f;
+            const float sliderY = h * 0.5f - 2.0f;
+            const float sliderW = 280.0f;
+            const float sliderH = 12.0f;
+            const float t = static_cast<float>(renderDistanceChunks_ - 1) / 63.0f;
+            const float knobX = sliderX + t * sliderW;
+            const Button knob{knobX - 9.0f, sliderY - 6.0f, 18.0f, 24.0f, ""};
+            const float climbSliderY = h * 0.5f + 34.0f;
+            const float climbT = static_cast<float>(climbStepVoxels_ - 1) /
+                                 static_cast<float>(kMaxClimbSliderVoxels - 1);
+            const float climbKnobX = sliderX + climbT * sliderW;
+            const Button climbKnob{climbKnobX - 9.0f, climbSliderY - 6.0f, 18.0f, 24.0f, ""};
+            const bool overSliderTrack = static_cast<float>(mx) >= sliderX - 8.0f &&
+                                         static_cast<float>(mx) <= sliderX + sliderW + 8.0f &&
+                                         static_cast<float>(my) >= sliderY - 12.0f &&
+                                         static_cast<float>(my) <= sliderY + sliderH + 12.0f;
+            const bool overClimbTrack = static_cast<float>(mx) >= sliderX - 8.0f &&
+                                        static_cast<float>(mx) <= sliderX + sliderW + 8.0f &&
+                                        static_cast<float>(my) >= climbSliderY - 12.0f &&
+                                        static_cast<float>(my) <= climbSliderY + sliderH + 12.0f;
+            if (leftDown && (draggingRenderDistanceSlider_ || overSliderTrack || isPointInButton(mx, my, knob))) {
+                draggingRenderDistanceSlider_ = true;
+                const float local = std::clamp((static_cast<float>(mx) - sliderX) / sliderW, 0.0f, 1.0f);
+                const int rd = std::clamp(static_cast<int>(std::lround(1.0f + local * 63.0f)), 1, 64);
+                if (rd != renderDistanceChunks_) {
+                    renderDistanceChunks_ = rd;
+                    applyRenderDistanceSetting();
+                }
+            }
+            if (leftDown &&
+                (draggingClimbStrengthSlider_ || overClimbTrack || isPointInButton(mx, my, climbKnob))) {
+                draggingClimbStrengthSlider_ = true;
+                const float local = std::clamp((static_cast<float>(mx) - sliderX) / sliderW, 0.0f, 1.0f);
+                climbStepVoxels_ = std::clamp(
+                    static_cast<int>(std::lround(1.0f + local * static_cast<float>(kMaxClimbSliderVoxels - 1))),
+                    1, kMaxClimbSliderVoxels);
+            }
+            if (!leftDown) {
+                draggingRenderDistanceSlider_ = false;
+                draggingClimbStrengthSlider_ = false;
+            }
+        }
+
+        if (leftDown && !leftMouseWasDown_) {
             if (scene_ == Scene::MainMenu) {
                 Button play{w * 0.5f - 120.0f, h * 0.5f - 30.0f, 240.0f, 46.0f, "PLAY"};
                 Button quit{w * 0.5f - 120.0f, h * 0.5f + 28.0f, 240.0f, 46.0f, "QUIT"};
@@ -272,15 +561,18 @@ void Game::processInput(float dt) {
                     scene_ = Scene::MainMenu;
                 }
             } else if (scene_ == Scene::SettingsMenu) {
-                Button minus{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 64.0f, 42.0f, "-"};
-                Button plus{w * 0.5f + 76.0f, h * 0.5f - 10.0f, 64.0f, 42.0f, "+"};
-                Button back{w * 0.5f - 140.0f, h * 0.5f + 58.0f, 280.0f, 42.0f, "BACK"};
-                if (isPointInButton(mx, my, minus)) {
-                    renderDistanceChunks_ = std::max(1, renderDistanceChunks_ - 1);
+                Button perf{w * 0.5f - 140.0f, h * 0.5f + 62.0f, 280.0f, 42.0f, ""};
+                Button vsync{w * 0.5f - 140.0f, h * 0.5f + 104.0f, 280.0f, 42.0f, ""};
+                Button fpsLimit{w * 0.5f - 140.0f, h * 0.5f + 146.0f, 280.0f, 42.0f, ""};
+                Button back{w * 0.5f - 140.0f, h * 0.5f + 188.0f, 280.0f, 42.0f, "BACK"};
+                if (isPointInButton(mx, my, perf)) {
+                    performanceMode_ = !performanceMode_;
                     applyRenderDistanceSetting();
-                } else if (isPointInButton(mx, my, plus)) {
-                    renderDistanceChunks_ = std::min(24, renderDistanceChunks_ + 1);
-                    applyRenderDistanceSetting();
+                } else if (isPointInButton(mx, my, vsync)) {
+                    vsyncEnabled_ = !vsyncEnabled_;
+                    applyVsyncSetting();
+                } else if (isPointInButton(mx, my, fpsLimit)) {
+                    fpsLimitMode_ = (fpsLimitMode_ + 1) % 4;
                 } else if (isPointInButton(mx, my, back)) {
                     scene_ = Scene::MainMenu;
                 }
@@ -334,6 +626,47 @@ void Game::processInput(float dt) {
     }
 
     const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    if (noclipEnabled_) {
+        const float cosPitch = std::cos(player_.pitch);
+        const Vec3 forward = {-std::sin(player_.yaw) * cosPitch, std::sin(player_.pitch), -std::cos(player_.yaw) * cosPitch};
+        const Vec3 right = {-std::cos(player_.yaw), 0.0f, std::sin(player_.yaw)};
+        const Vec3 up{0.0f, 1.0f, 0.0f};
+
+        Vec3 moveDir{0.0f, 0.0f, 0.0f};
+        if (keys[SDL_SCANCODE_W]) {
+            moveDir += forward;
+        }
+        if (keys[SDL_SCANCODE_S]) {
+            moveDir += forward * -1.0f;
+        }
+        if (keys[SDL_SCANCODE_D]) {
+            moveDir += right;
+        }
+        if (keys[SDL_SCANCODE_A]) {
+            moveDir += right * -1.0f;
+        }
+        if (keys[SDL_SCANCODE_SPACE]) {
+            moveDir += up;
+        }
+        if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C]) {
+            moveDir += up * -1.0f;
+        }
+
+        const float speedSq = moveDir.x * moveDir.x + moveDir.y * moveDir.y + moveDir.z * moveDir.z;
+        if (speedSq > 0.0001f) {
+            float speed = kNoClipSpeed;
+            if (keys[SDL_SCANCODE_LSHIFT]) {
+                speed *= kNoClipBoostMultiplier;
+            }
+            player_.position += normalize(moveDir) * (speed * dt);
+        }
+
+        const float minY = -2.0f;
+        const float maxY = static_cast<float>(world_.height()) * kBlockSize + 2.0f;
+        player_.position.y = std::clamp(player_.position.y, minY, maxY);
+        return;
+    }
+
     const bool crouchHeld = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C];
     if (crouchHeld) {
         isCrouching_ = true;
@@ -367,21 +700,32 @@ void Game::processInput(float dt) {
         isGrounded_ = false;
     }
 
+    Vec3 planarMoveDir{0.0f, 0.0f, 0.0f};
     const float speedSq = moveDir.x * moveDir.x + moveDir.z * moveDir.z;
     if (speedSq > 0.0001f) {
-        const Vec3 velocity = normalize(moveDir) * (moveSpeed * dt);
+        planarMoveDir = normalize(moveDir);
+        const Vec3 velocity = planarMoveDir * (moveSpeed * dt);
 
         Vec3 tryX = player_.position;
         tryX.x += velocity.x;
         if (!collidesAt(tryX, playerHeight)) {
             player_.position.x = tryX.x;
         } else {
-            Vec3 stepX = tryX;
-            stepX.y += kStepHeight;
-            if (!collidesAt(stepX, playerHeight)) {
-                player_.position = stepX;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = true;
+            const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
+                                   (isGrounded_ || hasGroundContact(player_.position));
+            if (allowStep) {
+                for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
+                    Vec3 stepX = tryX;
+                    stepX.y += kBlockSize * static_cast<float>(stepVox);
+                    const Vec3 centerBelowX{stepX.x, stepX.y - (kBlockSize * 0.20f), stepX.z};
+                    const bool hasStepSupportX = hasGroundContact(stepX) || isSolidAtWorld(centerBelowX);
+                    if (!collidesAt(stepX, playerHeight) && hasStepSupportX) {
+                        player_.position = stepX;
+                        verticalVelocity_ = 0.0f;
+                        isGrounded_ = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -390,18 +734,82 @@ void Game::processInput(float dt) {
         if (!collidesAt(tryZ, playerHeight)) {
             player_.position.z = tryZ.z;
         } else {
-            Vec3 stepZ = tryZ;
-            stepZ.y += kStepHeight;
-            if (!collidesAt(stepZ, playerHeight)) {
-                player_.position = stepZ;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = true;
+            const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
+                                   (isGrounded_ || hasGroundContact(player_.position));
+            if (allowStep) {
+                for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
+                    Vec3 stepZ = tryZ;
+                    stepZ.y += kBlockSize * static_cast<float>(stepVox);
+                    const Vec3 centerBelowZ{stepZ.x, stepZ.y - (kBlockSize * 0.20f), stepZ.z};
+                    const bool hasStepSupportZ = hasGroundContact(stepZ) || isSolidAtWorld(centerBelowZ);
+                    if (!collidesAt(stepZ, playerHeight) && hasStepSupportZ) {
+                        player_.position = stepZ;
+                        verticalVelocity_ = 0.0f;
+                        isGrounded_ = true;
+                        break;
+                    }
+                }
             }
         }
 
         if (!collidesAt(player_.position, playerHeight)) {
             lastSafePosition_ = player_.position;
             hasLastSafePosition_ = true;
+        }
+    }
+
+    // Climb assist: snap up to nearby walkable top surfaces under/just ahead of player footprint.
+    if (!noclipEnabled_ && speedSq > 0.0001f &&
+        verticalVelocity_ <= (kJumpSpeed * 0.30f)) {
+        const float invBlockSize = 1.0f / kBlockSize;
+        const float sampleRadius = std::max(0.0f, kPlayerRadius - (kBlockSize * 0.25f));
+        const float probeForward = kPlayerRadius + kBlockSize * 2.0f;
+        const std::array<Vec3, 3> centers{
+            Vec3{player_.position.x, player_.position.y, player_.position.z},
+            Vec3{player_.position.x + planarMoveDir.x * (probeForward * 0.5f), player_.position.y,
+                 player_.position.z + planarMoveDir.z * (probeForward * 0.5f)},
+            Vec3{player_.position.x + planarMoveDir.x * probeForward, player_.position.y,
+                 player_.position.z + planarMoveDir.z * probeForward},
+        };
+
+        const float maxStepUp = kBlockSize * static_cast<float>(climbStepVoxels_);
+        for (const Vec3& center : centers) {
+            const std::array<Vec3, 5> samples{
+                Vec3{center.x, center.y, center.z},
+                Vec3{center.x - sampleRadius, center.y, center.z - sampleRadius},
+                Vec3{center.x + sampleRadius, center.y, center.z - sampleRadius},
+                Vec3{center.x - sampleRadius, center.y, center.z + sampleRadius},
+                Vec3{center.x + sampleRadius, center.y, center.z + sampleRadius},
+            };
+
+            float bestFeetY = player_.position.y;
+            for (const Vec3& s : samples) {
+                const int vx = static_cast<int>(std::floor(s.x * invBlockSize));
+                const int vz = static_cast<int>(std::floor(s.z * invBlockSize));
+                if (!world_.hasChunkDataAt(vx, vz)) {
+                    continue;
+                }
+                const int top = world_.columnTop(vx, vz);
+                if (top < 0) {
+                    continue;
+                }
+                const float feetY = static_cast<float>(top + 1) * kBlockSize;
+                if (feetY > bestFeetY) {
+                    bestFeetY = feetY;
+                }
+            }
+
+            if (bestFeetY > player_.position.y && bestFeetY <= player_.position.y + maxStepUp) {
+                Vec3 raised = player_.position;
+                raised.y = bestFeetY;
+                if (!collidesAt(raised, playerHeight)) {
+                    player_.position = raised;
+                    verticalVelocity_ = 0.0f;
+                    isGrounded_ = true;
+                    climbCooldownTimer_ = climbCooldownSeconds_;
+                    break;
+                }
+            }
         }
     }
 }
@@ -414,13 +822,29 @@ void Game::update(float dt) {
         fpsAccum_ = 0.0f;
         fpsFrames_ = 0;
     }
+    updatePerformanceStats(dt);
 
     if (scene_ != Scene::InGame) {
         return;
     }
 
-    world_.updateStreaming(player_.position, kBlockSize, player_.yaw);
+    climbCooldownTimer_ = std::max(0.0f, climbCooldownTimer_ - dt);
+
+    const float streamInterval = performanceMode_ ? 0.05f
+                                                   : (renderDistanceChunks_ >= 48 ? 0.015f
+                                                                                  : (renderDistanceChunks_ >= 24 ? 0.03f : 0.06f));
+    streamUpdateAccumulator_ += dt;
+    if (streamUpdateAccumulator_ >= streamInterval) {
+        world_.updateStreaming(player_.position, kBlockSize, player_.yaw);
+        streamUpdateAccumulator_ = std::min(streamUpdateAccumulator_ - streamInterval, streamInterval);
+    }
     syncMultiplayer();
+
+    if (noclipEnabled_) {
+        verticalVelocity_ = 0.0f;
+        isGrounded_ = false;
+        return;
+    }
 
     verticalVelocity_ = std::max(verticalVelocity_ - (kGravity * dt), -kMaxFallSpeed);
 
@@ -442,23 +866,70 @@ void Game::update(float dt) {
     }
 
     const float minY = kBlockSize * 0.5f;
-    const float maxY = std::max(minY, static_cast<float>(world_.height()) * kBlockSize - playerHeight);
+    const float maxY = std::max(minY, static_cast<float>(world_.height()) * kBlockSize + 4.0f);
     player_.position.y = std::clamp(player_.position.y, minY, maxY);
 
     if (!collidesAt(player_.position, playerHeight)) {
+        stuckFrames_ = 0;
         lastSafePosition_ = player_.position;
         hasLastSafePosition_ = true;
-    } else if (hasLastSafePosition_) {
-        player_.position = lastSafePosition_;
-        verticalVelocity_ = 0.0f;
-        isGrounded_ = true;
     } else {
-        player_.position = findSpawnPosition();
-        lastSafePosition_ = player_.position;
-        hasLastSafePosition_ = true;
-        verticalVelocity_ = 0.0f;
-        isGrounded_ = false;
+        ++stuckFrames_;
+
+        // Avoid immediate hard snap-back; try a tiny upward nudge first.
+        if (stuckFrames_ <= 2) {
+            Vec3 nudge = player_.position;
+            nudge.y += kBlockSize * 0.6f;
+            if (!collidesAt(nudge, playerHeight)) {
+                player_.position = nudge;
+                verticalVelocity_ = 0.0f;
+                isGrounded_ = false;
+                return;
+            }
+        }
+
+        if (stuckFrames_ >= 3 && hasLastSafePosition_) {
+            player_.position = lastSafePosition_;
+            verticalVelocity_ = 0.0f;
+            isGrounded_ = true;
+        } else if (!hasLastSafePosition_) {
+            player_.position = findSpawnPosition();
+            lastSafePosition_ = player_.position;
+            hasLastSafePosition_ = true;
+            verticalVelocity_ = 0.0f;
+            isGrounded_ = false;
+        }
     }
+}
+
+void Game::updatePerformanceStats(float dt) {
+    perfStatsAccumulator_ += dt;
+    if (perfStatsAccumulator_ < 1.0f) {
+        return;
+    }
+    perfStatsAccumulator_ = 0.0f;
+
+    int usedRam = -1;
+    int totalRam = -1;
+    if (readSystemRamMb(usedRam, totalRam)) {
+        ramUsedMb_ = usedRam;
+        ramTotalMb_ = totalRam;
+    } else {
+        ramUsedMb_ = -1;
+        ramTotalMb_ = -1;
+    }
+    gameRamUsedMb_ = readProcessRssMb();
+    int systemCpu = -1;
+    int gameCpu = -1;
+    if (readCpuPercents(systemCpu, gameCpu)) {
+        cpuUsagePct_ = systemCpu;
+        gameCpuUsagePct_ = gameCpu;
+    } else {
+        cpuUsagePct_ = -1;
+        gameCpuUsagePct_ = -1;
+    }
+    gpuUsagePct_ = readGpuBusyPercent();
+    queryGpuMemoryMb(gpuMemUsedMb_, gpuMemTotalMb_);
 }
 
 void Game::render() {
@@ -526,23 +997,65 @@ void Game::startGame(PlayMode mode) {
     isCrouching_ = false;
     remoteVisible_ = false;
     lastRemoteUpdateTicks_ = 0;
+    streamUpdateAccumulator_ = 0.08f;
+    stuckFrames_ = 0;
     lastSafePosition_ = player_.position;
     hasLastSafePosition_ = true;
+    noclipEnabled_ = false;
+    climbCooldownTimer_ = 0.0f;
 
     scene_ = Scene::InGame;
     setMouseCaptured(true);
 }
 
 void Game::applyRenderDistanceSetting() {
-    world_.setLoadRadiusChunks(renderDistanceChunks_);
-    const float distance = static_cast<float>(world_.chunkSize() * renderDistanceChunks_) * kBlockSize * 1.2f;
+    // Respect requested distance more directly; only force low-spec when user enables it.
+    const bool autoLowSpec = performanceMode_;
+    const int streamRadius = std::clamp(renderDistanceChunks_, 2, 64);
+    world_.setLoadRadiusChunks(streamRadius);
+    const int streamBuildBudget = autoLowSpec ? std::clamp(2 + (streamRadius / 8), 2, 14)
+                                              : std::clamp(4 + (streamRadius / 6), 4, 22);
+    const int streamUnloadBudget = autoLowSpec ? std::clamp(10 + streamRadius, 12, 96)
+                                               : std::clamp(16 + streamRadius * 2, 24, 180);
+    const int streamTimeBudgetMs = autoLowSpec ? 2 : 4;
+    world_.setStreamingTuning(streamBuildBudget, streamUnloadBudget, streamTimeBudgetMs);
+
+    const int meshBuildBudget = autoLowSpec ? std::clamp(2 + (streamRadius / 10), 2, 10)
+                                            : std::clamp(4 + (streamRadius / 8), 4, 14);
+    const int meshRebuildBudget = autoLowSpec ? std::clamp(2 + (streamRadius / 12), 2, 8)
+                                              : std::clamp(3 + (streamRadius / 10), 3, 12);
+    const int meshTimeBudgetMs = autoLowSpec ? 2 : 4;
+    renderer_.setMeshBudgets(meshBuildBudget, meshRebuildBudget, meshTimeBudgetMs);
+
+    const float distanceScale = autoLowSpec ? 3.0f : 4.8f;
+    const float distance = static_cast<float>(world_.chunkSize() * renderDistanceChunks_) * kBlockSize * distanceScale;
     renderer_.setRenderDistance(distance);
-    renderer_.setGpuChunkRendering(false);
+    renderer_.setGpuChunkRendering(true);
+    renderer_.setLowSpecMode(autoLowSpec);
 }
 
 void Game::setMouseCaptured(bool captured) {
     SDL_SetRelativeMouseMode(captured ? SDL_TRUE : SDL_FALSE);
     SDL_ShowCursor(captured ? SDL_DISABLE : SDL_ENABLE);
+}
+
+void Game::applyVsyncSetting() {
+    if (!glContext_) {
+        return;
+    }
+    const int interval = vsyncEnabled_ ? 1 : 0;
+    if (SDL_GL_SetSwapInterval(interval) != 0) {
+        SDL_Log("SDL_GL_SetSwapInterval failed: %s", SDL_GetError());
+    }
+}
+
+int Game::currentFpsLimit() const {
+    switch (fpsLimitMode_) {
+        case 1: return 60;
+        case 2: return 120;
+        case 3: return 240;
+        default: return 0;
+    }
 }
 
 void Game::setTextInputActive(bool active) {
@@ -602,18 +1115,134 @@ void Game::renderPlayMenu(int w, int h) {
 }
 
 void Game::renderSettingsMenu(int w, int h) {
-    Button minus{w * 0.5f - 140.0f, h * 0.5f - 10.0f, 64.0f, 42.0f, "-"};
-    Button plus{w * 0.5f + 76.0f, h * 0.5f - 10.0f, 64.0f, 42.0f, "+"};
-    Button back{w * 0.5f - 140.0f, h * 0.5f + 58.0f, 280.0f, 42.0f, "BACK"};
+    Button perf{w * 0.5f - 140.0f, h * 0.5f + 62.0f, 280.0f, 42.0f, ""};
+    Button vsync{w * 0.5f - 140.0f, h * 0.5f + 104.0f, 280.0f, 42.0f, ""};
+    Button fpsLimit{w * 0.5f - 140.0f, h * 0.5f + 146.0f, 280.0f, 42.0f, ""};
+    Button back{w * 0.5f - 140.0f, h * 0.5f + 188.0f, 280.0f, 42.0f, "BACK"};
 
     char rdText[64];
     std::snprintf(rdText, sizeof(rdText), "RENDER DISTANCE: %d", renderDistanceChunks_);
+    const float sliderX = w * 0.5f - 140.0f;
+    const float sliderY = h * 0.5f - 2.0f;
+    const float sliderW = 280.0f;
+    const float sliderH = 12.0f;
+    const float t = static_cast<float>(renderDistanceChunks_ - 1) / 63.0f;
+    const float knobX = sliderX + t * sliderW;
+    const Button knob{knobX - 9.0f, sliderY - 6.0f, 18.0f, 24.0f, ""};
+    char climbText[64];
+    std::snprintf(climbText, sizeof(climbText), "CLIMB STRENGTH: %d VOX", climbStepVoxels_);
+    const float climbSliderY = h * 0.5f + 34.0f;
+    const float climbT = static_cast<float>(climbStepVoxels_ - 1) /
+                         static_cast<float>(kMaxClimbSliderVoxels - 1);
+    const float climbKnobX = sliderX + climbT * sliderW;
+    const Button climbKnob{climbKnobX - 9.0f, climbSliderY - 6.0f, 18.0f, 24.0f, ""};
 
     begin2D(w, h);
     drawText2D(w * 0.5f - 160.0f, h * 0.28f, "SETTINGS", 4.0f, 0.92f, 0.95f, 1.0f);
-    drawText2D(w * 0.5f - 150.0f, h * 0.5f - 62.0f, rdText, 2.2f, 0.90f, 0.94f, 1.0f);
-    renderButton(minus, isButtonHovered(minus));
-    renderButton(plus, isButtonHovered(plus));
+    drawText2D(w * 0.5f - 150.0f, h * 0.5f - 62.0f, rdText, 2.1f, 0.90f, 0.94f, 1.0f);
+
+    glColor3f(0.14f, 0.22f, 0.34f);
+    glBegin(GL_QUADS);
+    glVertex2f(sliderX, sliderY);
+    glVertex2f(sliderX + sliderW, sliderY);
+    glVertex2f(sliderX + sliderW, sliderY + sliderH);
+    glVertex2f(sliderX, sliderY + sliderH);
+    glEnd();
+    glColor3f(0.24f, 0.36f, 0.55f);
+    glBegin(GL_QUADS);
+    glVertex2f(sliderX, sliderY);
+    glVertex2f(knobX, sliderY);
+    glVertex2f(knobX, sliderY + sliderH);
+    glVertex2f(sliderX, sliderY + sliderH);
+    glEnd();
+    const bool knobHover = draggingRenderDistanceSlider_ || isButtonHovered(knob);
+    glColor3f(knobHover ? 0.92f : 0.80f, knobHover ? 0.96f : 0.88f, 1.00f);
+    glBegin(GL_QUADS);
+    glVertex2f(knob.x, knob.y);
+    glVertex2f(knob.x + knob.w, knob.y);
+    glVertex2f(knob.x + knob.w, knob.y + knob.h);
+    glVertex2f(knob.x, knob.y + knob.h);
+    glEnd();
+
+    drawText2D(w * 0.5f - 150.0f, h * 0.5f + 18.0f, climbText, 2.1f, 0.90f, 0.94f, 1.0f);
+    glColor3f(0.14f, 0.22f, 0.34f);
+    glBegin(GL_QUADS);
+    glVertex2f(sliderX, climbSliderY);
+    glVertex2f(sliderX + sliderW, climbSliderY);
+    glVertex2f(sliderX + sliderW, climbSliderY + sliderH);
+    glVertex2f(sliderX, climbSliderY + sliderH);
+    glEnd();
+    glColor3f(0.24f, 0.36f, 0.55f);
+    glBegin(GL_QUADS);
+    glVertex2f(sliderX, climbSliderY);
+    glVertex2f(climbKnobX, climbSliderY);
+    glVertex2f(climbKnobX, climbSliderY + sliderH);
+    glVertex2f(sliderX, climbSliderY + sliderH);
+    glEnd();
+    const bool climbKnobHover = draggingClimbStrengthSlider_ || isButtonHovered(climbKnob);
+    glColor3f(climbKnobHover ? 0.92f : 0.80f, climbKnobHover ? 0.96f : 0.88f, 1.00f);
+    glBegin(GL_QUADS);
+    glVertex2f(climbKnob.x, climbKnob.y);
+    glVertex2f(climbKnob.x + climbKnob.w, climbKnob.y);
+    glVertex2f(climbKnob.x + climbKnob.w, climbKnob.y + climbKnob.h);
+    glVertex2f(climbKnob.x, climbKnob.y + climbKnob.h);
+    glEnd();
+
+    const bool perfHover = isButtonHovered(perf);
+    const float pR = perfHover ? 0.24f : 0.17f;
+    const float pG = perfHover ? 0.33f : 0.24f;
+    const float pB = perfHover ? 0.48f : 0.34f;
+    glColor3f(pR, pG, pB);
+    glBegin(GL_QUADS);
+    glVertex2f(perf.x, perf.y);
+    glVertex2f(perf.x + perf.w, perf.y);
+    glVertex2f(perf.x + perf.w, perf.y + perf.h);
+    glVertex2f(perf.x, perf.y + perf.h);
+    glEnd();
+    glColor3f(0.64f, 0.74f, 0.90f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(perf.x, perf.y);
+    glVertex2f(perf.x + perf.w, perf.y);
+    glVertex2f(perf.x + perf.w, perf.y + perf.h);
+    glVertex2f(perf.x, perf.y + perf.h);
+    glEnd();
+
+    drawText2D(perf.x + 10.0f, perf.y + 12.0f, "PERFORMANCE MODE", 1.8f, 0.93f, 0.96f, 1.0f);
+    const float pillW = 74.0f;
+    const float pillH = 24.0f;
+    const float pillX = perf.x + perf.w - pillW - 10.0f;
+    const float pillY = perf.y + (perf.h - pillH) * 0.5f;
+    glColor3f(performanceMode_ ? 0.24f : 0.30f, performanceMode_ ? 0.60f : 0.34f, performanceMode_ ? 0.30f : 0.38f);
+    glBegin(GL_QUADS);
+    glVertex2f(pillX, pillY);
+    glVertex2f(pillX + pillW, pillY);
+    glVertex2f(pillX + pillW, pillY + pillH);
+    glVertex2f(pillX, pillY + pillH);
+    glEnd();
+    const float dotW = 30.0f;
+    const float dotX = performanceMode_ ? (pillX + pillW - dotW - 3.0f) : (pillX + 3.0f);
+    glColor3f(0.95f, 0.97f, 1.0f);
+    glBegin(GL_QUADS);
+    glVertex2f(dotX, pillY + 3.0f);
+    glVertex2f(dotX + dotW, pillY + 3.0f);
+    glVertex2f(dotX + dotW, pillY + pillH - 3.0f);
+    glVertex2f(dotX, pillY + pillH - 3.0f);
+    glEnd();
+
+    const bool vsyncHover = isButtonHovered(vsync);
+    renderButton(vsync, vsyncHover);
+    drawText2D(vsync.x + 12.0f, vsync.y + 12.0f, vsyncEnabled_ ? "VSYNC: ON" : "VSYNC: OFF", 1.8f, 0.95f, 0.97f, 1.0f);
+
+    renderButton(fpsLimit, isButtonHovered(fpsLimit));
+    const int limit = currentFpsLimit();
+    char fpsLimitText[48];
+    if (limit > 0) {
+        std::snprintf(fpsLimitText, sizeof(fpsLimitText), "FPS LIMIT: %d", limit);
+    } else {
+        std::snprintf(fpsLimitText, sizeof(fpsLimitText), "FPS LIMIT: OFF");
+    }
+    drawText2D(fpsLimit.x + 12.0f, fpsLimit.y + 12.0f, fpsLimitText, 1.8f, 0.95f, 0.97f, 1.0f);
+
     renderButton(back, isButtonHovered(back));
     end2D();
 }
@@ -657,16 +1286,79 @@ void Game::renderJoinMenu(int w, int h) {
 void Game::renderHud(int w, int h) {
     char fpsText[32];
     std::snprintf(fpsText, sizeof(fpsText), "FPS: %d", displayedFps_);
+    char ramText[96];
+    char cpuUseText[32];
+    char gpuUseText[96];
+    if (ramUsedMb_ >= 0 && ramTotalMb_ > 0) {
+        const int ramPct = std::clamp(
+            static_cast<int>(std::round((static_cast<float>(ramUsedMb_) / static_cast<float>(ramTotalMb_)) * 100.0f)),
+            0, 100);
+        const double ramUsedGb = static_cast<double>(ramUsedMb_) / 1024.0;
+        std::snprintf(ramText, sizeof(ramText), "RAM: %d%% (%.1f GB)", ramPct, ramUsedGb);
+    } else {
+        std::snprintf(ramText, sizeof(ramText), "RAM: N/A");
+    }
+    if (cpuUsagePct_ >= 0) {
+        std::snprintf(cpuUseText, sizeof(cpuUseText), "CPU: %d%%", cpuUsagePct_);
+    } else {
+        std::snprintf(cpuUseText, sizeof(cpuUseText), "CPU: N/A");
+    }
+    if (gpuUsagePct_ > 0) {
+        if (gpuMemTotalMb_ > 0 && gpuMemUsedMb_ >= 0) {
+            const double gpuUsedGb = static_cast<double>(gpuMemUsedMb_) / 1024.0;
+            std::snprintf(gpuUseText, sizeof(gpuUseText), "GPU: %d%% (%.1f GB)", gpuUsagePct_, gpuUsedGb);
+        } else {
+            std::snprintf(gpuUseText, sizeof(gpuUseText), "GPU: %d%%", gpuUsagePct_);
+        }
+    } else {
+        if (gpuMemTotalMb_ > 0 && gpuMemUsedMb_ >= 0) {
+            const int memPct = std::clamp(
+                static_cast<int>(std::round((static_cast<float>(gpuMemUsedMb_) / static_cast<float>(gpuMemTotalMb_)) * 100.0f)),
+                0, 100);
+            const double gpuUsedGb = static_cast<double>(gpuMemUsedMb_) / 1024.0;
+            std::snprintf(gpuUseText, sizeof(gpuUseText), "GPU: %d%%* (%.1f GB)", memPct, gpuUsedGb);
+        } else if (gpuUsageEstimatePct_ >= 0) {
+            std::snprintf(gpuUseText, sizeof(gpuUseText), "GPU: ~%d%%", gpuUsageEstimatePct_);
+        } else {
+            std::snprintf(gpuUseText, sizeof(gpuUseText), "GPU: 0%%");
+        }
+    }
 
-    const int len = static_cast<int>(std::strlen(fpsText));
-    const float fpsScale = 2.0f;
-    const float textWidth = ((static_cast<float>(len) * 6.0f) - 1.0f) * fpsScale;
+    const float hudScale = 1.6f;
+    const float panelPad = 8.0f;
+    const float lineH = 18.0f;
+    const float panelW = 320.0f;
+    const float panelH = 4.0f * lineH + panelPad * 2.0f;
+    const float panelX = static_cast<float>(w) - panelW - 10.0f;
+    const float panelY = 8.0f;
+    const float textX = panelX + panelPad;
+    const float textY = panelY + panelPad;
 
     begin2D(w, h);
-    const float fpsX = std::max(6.0f, static_cast<float>(w) - textWidth - 10.0f);
-    drawText2D(fpsX, 10.0f, fpsText, fpsScale, 0.94f, 0.96f, 1.0f);
+    glColor3f(0.06f, 0.10f, 0.16f);
+    glBegin(GL_QUADS);
+    glVertex2f(panelX, panelY);
+    glVertex2f(panelX + panelW, panelY);
+    glVertex2f(panelX + panelW, panelY + panelH);
+    glVertex2f(panelX, panelY + panelH);
+    glEnd();
+    glColor3f(0.42f, 0.52f, 0.66f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(panelX, panelY);
+    glVertex2f(panelX + panelW, panelY);
+    glVertex2f(panelX + panelW, panelY + panelH);
+    glVertex2f(panelX, panelY + panelH);
+    glEnd();
+
+    drawText2D(textX, textY + 0.0f * lineH, fpsText, hudScale, 0.94f, 0.96f, 1.0f);
+    drawText2D(textX, textY + 1.0f * lineH, ramText, hudScale, 0.90f, 0.95f, 1.0f);
+    drawText2D(textX, textY + 2.0f * lineH, cpuUseText, hudScale, 0.90f, 0.95f, 1.0f);
+    drawText2D(textX, textY + 3.0f * lineH, gpuUseText, hudScale, 0.90f, 0.95f, 1.0f);
     if (scene_ == Scene::InGame) {
         drawText2D(12.0f, 10.0f, modeLabel(), 2.0f, 0.88f, 0.92f, 0.98f);
+        if (noclipEnabled_) {
+            drawText2D(12.0f, 32.0f, "NOCLIP [N]", 2.0f, 0.90f, 0.98f, 0.90f);
+        }
     }
     end2D();
 }
@@ -924,7 +1616,7 @@ bool Game::collidesAt(const Vec3& feetPos, float playerHeight) const {
 }
 
 bool Game::hasGroundContact(const Vec3& feetPos) const {
-    const float probeY = feetPos.y - (kBlockSize * 0.35f);
+    const float probeY = feetPos.y - (kBlockSize * 0.20f);
     const float sampleRadius = std::max(0.0f, kPlayerRadius - (kBlockSize * 0.30f));
     const std::array<Vec3, 5> samples{
         Vec3{feetPos.x, probeY, feetPos.z},
@@ -934,12 +1626,17 @@ bool Game::hasGroundContact(const Vec3& feetPos) const {
         Vec3{feetPos.x + sampleRadius, probeY, feetPos.z + sampleRadius},
     };
 
-    for (const Vec3& sample : samples) {
-        if (isSolidAtWorld(sample)) {
-            return true;
+    if (isSolidAtWorld(samples[0])) {
+        return true;
+    }
+
+    int cornerHits = 0;
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        if (isSolidAtWorld(samples[i])) {
+            ++cornerHits;
         }
     }
-    return false;
+    return cornerHits >= 1;
 }
 
 bool Game::hasJumpHeadroom(const Vec3& feetPos, float playerHeight) const {

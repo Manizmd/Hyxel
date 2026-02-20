@@ -60,6 +60,9 @@ class Game {
 
     bool running_ = true;
     bool isFullscreen_ = false;
+    bool performanceMode_ = false;
+    bool vsyncEnabled_ = false;
+    int fpsLimitMode_ = 0;
     Scene scene_ = Scene::MainMenu;
     PlayMode mode_ = PlayMode::SinglePlayer;
     int renderDistanceChunks_ = 4;
@@ -73,13 +76,32 @@ class Game {
     float verticalVelocity_ = 0.0f;
     bool isGrounded_ = false;
     bool isCrouching_ = false;
+    bool noclipEnabled_ = false;
 
     float fpsAccum_ = 0.0f;
     int fpsFrames_ = 0;
     int displayedFps_ = 0;
+    float perfStatsAccumulator_ = 0.0f;
+    int ramUsedMb_ = -1;
+    int ramTotalMb_ = -1;
+    int gameRamUsedMb_ = -1;
+    int cpuUsagePct_ = -1;
+    int gameCpuUsagePct_ = -1;
+    int gpuUsagePct_ = -1;
+    int gpuUsageEstimatePct_ = -1;
+    int gpuMemUsedMb_ = -1;
+    int gpuMemTotalMb_ = -1;
+    float renderTimeMsAvg_ = 0.0f;
+    bool draggingRenderDistanceSlider_ = false;
+    bool draggingClimbStrengthSlider_ = false;
+    int climbStepVoxels_ = 5;
+    float climbCooldownSeconds_ = 0.035f;
+    float climbCooldownTimer_ = 0.0f;
     bool leftMouseWasDown_ = false;
     bool remoteVisible_ = false;
     uint32_t lastRemoteUpdateTicks_ = 0;
+    float streamUpdateAccumulator_ = 0.0f;
+    int stuckFrames_ = 0;
     Vec3 lastSafePosition_{0.0f, 0.0f, 0.0f};
     bool hasLastSafePosition_ = false;
 
@@ -90,6 +112,8 @@ class Game {
     void toggleFullscreen();
     void startGame(PlayMode mode);
     void applyRenderDistanceSetting();
+    void applyVsyncSetting();
+    int currentFpsLimit() const;
     void setMouseCaptured(bool captured);
     void setTextInputActive(bool active);
     uint16_t parsePortOrDefault(const std::string& text, uint16_t fallback) const;
@@ -104,6 +128,7 @@ class Game {
     void renderButton(const Button& button, bool hovered) const;
     bool isButtonHovered(const Button& button) const;
     bool isPointInButton(int x, int y, const Button& button) const;
+    void updatePerformanceStats(float dt);
     void drawText2D(float x, float y, const char* text, float scale, float r, float g, float b) const;
     void begin2D(int w, int h) const;
     void end2D() const;
