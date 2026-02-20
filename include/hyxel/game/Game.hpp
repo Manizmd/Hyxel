@@ -77,6 +77,7 @@ class Game {
     bool isGrounded_ = false;
     bool isCrouching_ = false;
     bool noclipEnabled_ = false;
+    bool firstPersonView_ = true;
 
     float fpsAccum_ = 0.0f;
     int fpsFrames_ = 0;
@@ -159,6 +160,7 @@ class Game {
     void renderJoinMenu(int w, int h);
     void renderHud(int w, int h);
     void renderRemotePlayer(const Player& camera, int w, int h) const;
+    void renderLocalPlayerThirdPerson(const Player& camera, int w, int h) const;
     void renderLocalPlayerLegs(int w, int h) const;
     void renderButton(const Button& button, bool hovered) const;
     bool isButtonHovered(const Button& button) const;

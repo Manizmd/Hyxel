@@ -532,6 +532,10 @@ void Game::processInput(float dt) {
                 isGrounded_ = false;
                 continue;
             }
+            if (scene_ == Scene::InGame && event.key.keysym.sym == SDLK_v) {
+                firstPersonView_ = !firstPersonView_;
+                continue;
+            }
 
             if (scene_ == Scene::PlayMenu && event.key.keysym.sym == SDLK_ESCAPE) {
                 scene_ = Scene::MainMenu;
@@ -836,14 +840,17 @@ void Game::processInput(float dt) {
     Vec3 planarMoveDir{0.0f, 0.0f, 0.0f};
     const float speedSq = moveDir.x * moveDir.x + moveDir.z * moveDir.z;
     if (speedSq > 0.0001f) {
+        const Vec3 startPos = player_.position;
         planarMoveDir = normalize(moveDir);
         const Vec3 velocity = planarMoveDir * (moveSpeed * dt);
+        bool blockedPlanar = false;
 
         Vec3 tryX = player_.position;
         tryX.x += velocity.x;
         if (!collidesAt(tryX, playerHeight)) {
             player_.position.x = tryX.x;
         } else {
+            blockedPlanar = true;
             const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
                                    (isGrounded_ || hasGroundContact(player_.position));
             if (allowStep) {
@@ -867,6 +874,7 @@ void Game::processInput(float dt) {
         if (!collidesAt(tryZ, playerHeight)) {
             player_.position.z = tryZ.z;
         } else {
+            blockedPlanar = true;
             const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
                                    (isGrounded_ || hasGroundContact(player_.position));
             if (allowStep) {
@@ -881,6 +889,64 @@ void Game::processInput(float dt) {
                         isGrounded_ = true;
                         break;
                     }
+                }
+            }
+        }
+
+        // If axis-by-axis resolution still blocks us (common at voxel corners/diagonals),
+        // try a combined planar step-up toward the intended destination.
+        if (blockedPlanar) {
+            Vec3 tryXZ = player_.position;
+            tryXZ.x += velocity.x;
+            tryXZ.z += velocity.z;
+            if (!collidesAt(tryXZ, playerHeight)) {
+                player_.position = tryXZ;
+            } else {
+                const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
+                                       (isGrounded_ || hasGroundContact(player_.position));
+                if (allowStep) {
+                    for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
+                        Vec3 stepXZ = tryXZ;
+                        stepXZ.y += kBlockSize * static_cast<float>(stepVox);
+                        const Vec3 centerBelow{stepXZ.x, stepXZ.y - (kBlockSize * 0.20f), stepXZ.z};
+                        const bool hasStepSupport = hasGroundContact(stepXZ) || isSolidAtWorld(centerBelow);
+                        if (!collidesAt(stepXZ, playerHeight) && hasStepSupport) {
+                            player_.position = stepXZ;
+                            verticalVelocity_ = 0.0f;
+                            isGrounded_ = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        const Vec3 deltaAfterMove = player_.position - startPos;
+        const float movedDistSq = deltaAfterMove.x * deltaAfterMove.x + deltaAfterMove.z * deltaAfterMove.z;
+        if (blockedPlanar && movedDistSq < 1e-6f) {
+            const Vec3 planarRight{-planarMoveDir.z, 0.0f, planarMoveDir.x};
+            const float sideProbe = kPlayerRadius * 0.70f;
+            const float fwdProbe = std::max(kBlockSize * 0.45f, std::sqrt(speedSq) * dt * 0.9f);
+            const float upProbe = kBlockSize * 0.80f;
+            const std::array<Vec3, 8> escapeOffsets{
+                planarMoveDir * fwdProbe + planarRight * sideProbe,
+                planarMoveDir * fwdProbe - planarRight * sideProbe,
+                planarRight * sideProbe,
+                planarRight * -sideProbe,
+                planarMoveDir * fwdProbe + Vec3{0.0f, upProbe, 0.0f},
+                planarMoveDir * fwdProbe + planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
+                planarMoveDir * fwdProbe - planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
+                Vec3{0.0f, upProbe, 0.0f},
+            };
+            for (const Vec3& off : escapeOffsets) {
+                const Vec3 candidate = startPos + off;
+                if (!collidesAt(candidate, playerHeight)) {
+                    player_.position = candidate;
+                    if (off.y > 0.0f) {
+                        verticalVelocity_ = 0.0f;
+                        isGrounded_ = true;
+                    }
+                    break;
                 }
             }
         }
@@ -1335,12 +1401,24 @@ void Game::render() {
 
     if (scene_ == Scene::InGame) {
         Player camera = player_;
+        const float viewPitch = player_.pitch + walkBobPitchOffset_ + breathPitchOffset_;
+        const float viewYaw = player_.yaw + walkBobYawOffset_;
+        camera.pitch = viewPitch;
+        camera.yaw = viewYaw;
         camera.position.y += currentEyeHeight() + walkBobYOffset_ + breathYOffset_;
-        camera.pitch += walkBobPitchOffset_ + breathPitchOffset_;
-        camera.yaw += walkBobYawOffset_;
+        if (!firstPersonView_) {
+            const float cosPitch = std::cos(viewPitch);
+            const Vec3 forward = {-std::sin(viewYaw) * cosPitch, std::sin(viewPitch), -std::cos(viewYaw) * cosPitch};
+            const Vec3 up{0.0f, 1.0f, 0.0f};
+            camera.position = camera.position - forward * 1.20f + up * 0.18f;
+        }
         renderer_.syncAndRender(world_, camera, w, h);
         renderRemotePlayer(camera, w, h);
-        renderLocalPlayerLegs(w, h);
+        if (firstPersonView_) {
+            renderLocalPlayerLegs(w, h);
+        } else {
+            renderLocalPlayerThirdPerson(camera, w, h);
+        }
         renderHud(w, h);
     } else if (scene_ == Scene::MainMenu) {
         glDisable(GL_DEPTH_TEST);
@@ -1422,6 +1500,7 @@ void Game::startGame(PlayMode mode) {
     remoteBreathPhase_ = 1.3f;
     remoteBreathBodyYOffset_ = 0.0f;
     localFeetRotateWithMove_ = false;
+    firstPersonView_ = true;
     streamUpdateAccumulator_ = 0.08f;
     stuckFrames_ = 0;
     lastSafePosition_ = player_.position;
@@ -1840,7 +1919,7 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
     }
     const Vec3 hipRight = bodyRight;
     const float phase = localLegPhase_;
-    const float stride = 0.120f * walkIntensity;
+    const float stride = 0.165f * walkIntensity;
     const float liftAmp = 0.030f * walkIntensity;
     const float facingDot = std::clamp(dot(footFacingDir, faceForward), -1.0f, 1.0f);
     const float turnStrength = std::clamp((1.0f - facingDot) / 0.55f, 0.0f, 1.0f);
@@ -1882,11 +1961,11 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
         float lift = 0.0f;
         if (normCycle < stanceRatio) {
             const float t = normCycle / stanceRatio;
-            footForwardOffset = (0.45f - 0.90f * t) * stride;
+            footForwardOffset = (0.62f - 1.24f * t) * stride;
             lift = 0.0f;
         } else {
             const float t = (normCycle - stanceRatio) / (1.0f - stanceRatio);
-            footForwardOffset = (-0.45f + 0.90f * t) * stride;
+            footForwardOffset = (-0.62f + 1.24f * t) * stride;
             lift = std::sin(t * 3.1415926f) * (liftAmp * 0.85f) * liftScale;
         }
         // While turning, add a small pivot-lift so the turn feels stepped, not sliding.
@@ -1921,7 +2000,7 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
         const float maxReach = thighLen + shinLen - 0.001f;
         dist = std::clamp(dist, 0.04f, maxReach);
         // Keep knees a bit straighter by biasing leg extension toward max reach.
-        dist = std::clamp(dist * 0.82f + maxReach * 0.18f, 0.04f, maxReach);
+        dist = std::clamp(dist * 0.72f + maxReach * 0.28f, 0.04f, maxReach);
         const float cosA = std::clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2.0f * thighLen * dist),
                                       -1.0f, 1.0f);
         const float baseAng = std::atan2(dy, dx);
@@ -1964,52 +2043,255 @@ void Game::renderLocalPlayerLegs(int w, int h) const {
     const Vec3 neckBase{player_.position.x, torsoY + torsoHalfHeight, player_.position.z};
     const Vec3 neckTop = neckBase + up * 0.065f;
     drawSegmentBox(neckBase, neckTop, torsoRight, 0.018f, 0.018f);
-
     auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
+        const float armBreath = std::sin(breathPhase_ + armSwingPhase) * 0.003f;
+        const float armBreathForward = std::sin(breathPhase_ + armSwingPhase + 0.8f) * 0.002f;
+        const float handSwing = std::sin(phase + armSwingPhase) * (0.040f * walkIntensity);
         const Vec3 shoulder =
-            Vec3{player_.position.x, torsoY + torsoHalfHeight * 0.74f, player_.position.z} + torsoRight * (0.086f * sideSign);
-        const float swing = std::sin(phase + armSwingPhase) * (0.030f * walkIntensity);
-        Vec3 armDir = normalize((up * -0.82f) + torsoForward * (0.21f + swing * 0.8f));
-        Vec3 elbow = shoulder + armDir * 0.178f;
-        Vec3 wrist = elbow + armDir * 0.158f;
+            Vec3{player_.position.x, torsoY + torsoHalfHeight * 0.74f, player_.position.z} + torsoRight * (0.086f * sideSign) +
+            up * armBreath + torsoForward * (armBreathForward + handSwing);
+        const float swing = std::sin(phase + armSwingPhase) * (0.038f * walkIntensity);
+        const Vec3 armDir = normalize((up * -0.86f) + torsoForward * (0.22f + swing * 1.05f));
+        const Vec3 elbowDir = normalize(armDir + torsoRight * (0.07f * sideSign) - torsoForward * 0.10f);
+        const Vec3 forearmDir = normalize(armDir - torsoRight * (0.05f * sideSign) - torsoForward * 0.05f);
+        const Vec3 elbow = shoulder + elbowDir * 0.176f - torsoForward * 0.028f;
+        const Vec3 wrist = elbow + forearmDir * 0.156f;
 
         glColor3f(rCol * 0.72f, gCol * 0.72f, bCol * 0.72f);
         drawSegmentBox(shoulder, elbow, torsoForward, 0.022f, 0.022f); // upper arm
         glColor3f(rCol * 0.78f, gCol * 0.78f, bCol * 0.78f);
         drawSegmentBox(elbow, wrist, torsoForward, 0.019f, 0.019f); // forearm
 
-        const Vec3 palmForward = normalize(torsoForward + up * -0.18f);
+        const Vec3 palmForward = normalize(forearmDir + up * -0.03f);
         const Vec3 palmRight = torsoRight * sideSign;
         Vec3 palmUp = normalize(cross(palmRight, palmForward));
         if (length(palmUp) < 1e-4f) {
             palmUp = up;
         }
-        const Vec3 palmCenter = wrist + palmForward * 0.024f + palmUp * 0.010f;
+        const Vec3 palmCenter = wrist + palmForward * 0.026f + palmUp * 0.008f;
         glColor3f(rCol * 0.88f, gCol * 0.88f, bCol * 0.88f);
         drawOrientedBox(palmCenter, palmRight, palmUp, palmForward, 0.034f, 0.022f, 0.028f); // palm
-
-        const Vec3 fingerDir1 = normalize(palmForward * 0.62f - palmUp * 0.78f);
-        const Vec3 fingerDir2 = normalize(palmForward * 0.14f - palmUp * 0.99f);
-        const float fingerHalf = 0.0072f;
-        const std::array<float, 4> fingerOffsets{-0.020f, -0.007f, 0.007f, 0.020f};
-        for (float off : fingerOffsets) {
-            const Vec3 base = palmCenter + palmRight * off + palmForward * 0.013f;
-            const Vec3 mid = base + fingerDir1 * 0.022f;
-            const Vec3 tip = mid + fingerDir2 * 0.017f;
-            glColor3f(rCol * 0.92f, gCol * 0.92f, bCol * 0.92f);
-            drawSegmentBox(base, mid, palmRight, fingerHalf, fingerHalf); // finger bone 1
-            drawSegmentBox(mid, tip, palmRight, fingerHalf * 0.92f, fingerHalf * 0.92f); // finger bone 2
-        }
-
-        const Vec3 thumbBase = palmCenter + palmRight * (0.032f) + palmForward * -0.006f;
-        const Vec3 thumbDir1 = normalize(palmRight * 0.50f + palmForward * 0.10f - palmUp * 1.12f);
-        const Vec3 thumbDir2 = normalize(palmRight * 0.22f + palmForward * 0.04f - palmUp * 1.24f);
-        const Vec3 thumbMid = thumbBase + thumbDir1 * 0.023f;
-        const Vec3 thumbTip = thumbMid + thumbDir2 * 0.018f;
-        drawSegmentBox(thumbBase, thumbMid, palmForward, 0.0078f, 0.0078f); // thumb bone 1
-        drawSegmentBox(thumbMid, thumbTip, palmForward, 0.0072f, 0.0072f); // thumb bone 2
     };
 
+    drawArmAndFist(-1.0f, 0.0f, 0.82f, 0.24f, 0.24f);
+    drawArmAndFist(1.0f, 3.1415926f, 0.82f, 0.24f, 0.24f);
+}
+
+void Game::renderLocalPlayerThirdPerson(const Player& camera, int w, int h) const {
+    const float fovY = 1.0f;
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const float nearPlane = 0.05f;
+    const float farPlane = 220.0f;
+    const float f = 1.0f / std::tan(fovY * 0.5f);
+    const float m00 = f / aspect;
+    const float m11 = f;
+    const float m22 = (farPlane + nearPlane) / (nearPlane - farPlane);
+    const float m23 = (2.0f * farPlane * nearPlane) / (nearPlane - farPlane);
+
+    GLfloat proj[16] = {
+        m00, 0.0f, 0.0f, 0.0f,
+        0.0f, m11, 0.0f, 0.0f,
+        0.0f, 0.0f, m22, -1.0f,
+        0.0f, 0.0f, m23, 0.0f,
+    };
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadMatrixf(proj);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glRotatef(-camera.pitch * 57.2958f, 1.0f, 0.0f, 0.0f);
+    glRotatef(-camera.yaw * 57.2958f, 0.0f, 1.0f, 0.0f);
+    glTranslatef(-camera.position.x, -camera.position.y, -camera.position.z);
+
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+
+    const Vec3 up{0.0f, 1.0f, 0.0f};
+    const Vec3 faceForward{-std::sin(player_.yaw), 0.0f, -std::cos(player_.yaw)};
+    Vec3 bodyForward = normalize(localLegFacingDir_);
+    if (length(bodyForward) < 1e-4f) {
+        bodyForward = faceForward;
+    }
+    const Vec3 bodyRight = normalize(cross(bodyForward, up));
+    const Vec3 pelvis{player_.position.x, player_.position.y + 0.63f + breathBodyYOffset_, player_.position.z};
+
+    const float walkIntensity = std::clamp(localMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+    const Vec3 gaitDir = normalize(localFootDir_);
+    const Vec3 stepTravelDir = gaitDir;
+    Vec3 footFacingDir = normalize(localLegFacingDir_);
+    if (length(footFacingDir) < 1e-4f) {
+        footFacingDir = bodyForward;
+    }
+    Vec3 footRightBasis = normalize(cross(footFacingDir, up));
+    if (length(footRightBasis) < 1e-4f) {
+        footRightBasis = bodyRight;
+    }
+    const Vec3 hipRight = bodyRight;
+    const float phase = localLegPhase_;
+    const float stride = 0.165f * walkIntensity;
+    const float liftAmp = 0.030f * walkIntensity;
+    const float facingDot = std::clamp(dot(footFacingDir, faceForward), -1.0f, 1.0f);
+    const float turnStrength = std::clamp((1.0f - facingDot) / 0.55f, 0.0f, 1.0f);
+    const float startTurnDot = std::cos(kLegTurnStartDegrees * 0.0174532925f);
+    const float turnInPlaceBlend = std::clamp((0.10f - localFrameMoveSpeed_) / 0.10f, 0.0f, 1.0f);
+    const float turnOver = std::clamp((startTurnDot - facingDot) / (startTurnDot - 0.25f), 0.0f, 1.0f);
+    const float turnInPlaceStrength = std::max(turnStrength, turnOver) * turnInPlaceBlend;
+    const float turnDir = (cross(footFacingDir, faceForward).y >= 0.0f) ? 1.0f : -1.0f;
+    const Vec3 torsoForward = bodyForward;
+    const Vec3 torsoRight = bodyRight;
+    const float hipOffset = 0.045f;
+    const float thighLen = 0.31f;
+    const float shinLen = 0.31f;
+    const float footLen = 0.11f;
+    const float footH = 0.035f;
+    const float baseFootForward = 0.010f;
+    const float footHalfW = 0.022f;
+
+    const float leftSwing = std::sin(phase + 0.0f);
+    const float rightSwing = std::sin(phase + 3.1415926f);
+    const Vec3 leftFootXZ = (pelvis + hipRight * (-hipOffset)) + stepTravelDir * (baseFootForward + leftSwing * stride);
+    const Vec3 rightFootXZ = (pelvis + hipRight * (hipOffset)) + stepTravelDir * (baseFootForward + rightSwing * stride);
+    const float leftGround = sampleSurfaceY(world_, kBlockSize, leftFootXZ.x, leftFootXZ.z, player_.position.y);
+    const float rightGround = sampleSurfaceY(world_, kBlockSize, rightFootXZ.x, rightFootXZ.z, player_.position.y);
+    const float groundDelta = std::clamp(rightGround - leftGround, -0.12f, 0.12f);
+    const float avgGround = 0.5f * (leftGround + rightGround);
+    const float pelvisBaseY = player_.position.y + 0.63f + breathBodyYOffset_;
+    const float pelvisY = std::max(pelvisBaseY - 0.03f, avgGround + (thighLen + shinLen) - 0.02f);
+    const Vec3 pelvisSynced{pelvis.x, pelvisY, pelvis.z};
+
+    auto drawLeg = [&](float sideSign, float phaseOffset) {
+        const float sideHipLift = std::clamp(sideSign * groundDelta * 0.28f, -0.05f, 0.05f);
+        const Vec3 hip = pelvisSynced + hipRight * (hipOffset * sideSign) + up * sideHipLift;
+        const float cycle = std::fmod((phase + phaseOffset) / (2.0f * 3.1415926f), 1.0f);
+        const float normCycle = (cycle < 0.0f) ? (cycle + 1.0f) : cycle;
+        const float stanceRatio = 0.66f;
+        const float liftScale = isGrounded_ ? std::clamp((walkIntensity - 0.06f) / 0.94f, 0.0f, 1.0f) : 1.0f;
+        float footForwardOffset = 0.0f;
+        float lift = 0.0f;
+        if (normCycle < stanceRatio) {
+            const float t = normCycle / stanceRatio;
+            footForwardOffset = (0.62f - 1.24f * t) * stride;
+            lift = 0.0f;
+        } else {
+            const float t = (normCycle - stanceRatio) / (1.0f - stanceRatio);
+            footForwardOffset = (-0.62f + 1.24f * t) * stride;
+            lift = std::sin(t * 3.1415926f) * (liftAmp * 0.85f) * liftScale;
+        }
+        const float turnLiftPhase = std::sin(localTurnStepPhase_ + phaseOffset);
+        const float turnLift = std::max(0.0f, turnLiftPhase) * (0.032f * turnInPlaceStrength);
+        lift += turnLift;
+        const Vec3 turnSideOffset = hipRight * (turnDir * 0.030f * turnInPlaceStrength);
+        const Vec3 footXZ = hip + turnSideOffset + stepTravelDir * (baseFootForward + footForwardOffset);
+        const float fallbackY = player_.position.y;
+        const float groundCenter = sampleSurfaceY(world_, kBlockSize, footXZ.x, footXZ.z, fallbackY);
+        const float groundFront = sampleSurfaceY(world_, kBlockSize, footXZ.x + footFacingDir.x * (footLen * 0.5f),
+                                                 footXZ.z + footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundBack = sampleSurfaceY(world_, kBlockSize, footXZ.x - footFacingDir.x * (footLen * 0.5f),
+                                                footXZ.z - footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundRight = sampleSurfaceY(world_, kBlockSize, footXZ.x + footRightBasis.x * footHalfW,
+                                                 footXZ.z + footRightBasis.z * footHalfW, groundCenter);
+        const float groundLeft = sampleSurfaceY(world_, kBlockSize, footXZ.x - footRightBasis.x * footHalfW,
+                                                footXZ.z - footRightBasis.z * footHalfW, groundCenter);
+        const float groundRef = isGrounded_ ? groundCenter : (hip.y - (thighLen + shinLen) + 0.02f);
+        float footY = groundRef + lift;
+        footY = std::clamp(footY, hip.y - (thighLen + shinLen) + 0.005f, hip.y - 0.04f);
+        const Vec3 footSole{footXZ.x, footY, footXZ.z};
+
+        Vec3 kneeBendDir = footFacingDir;
+        kneeBendDir = normalize(kneeBendDir + hipRight * (sideSign * 0.22f));
+        if (length(kneeBendDir) < 1e-4f) {
+            kneeBendDir = footFacingDir;
+        }
+        const float dx = dot(footSole - hip, kneeBendDir);
+        const float dy = footSole.y - hip.y;
+        float dist = std::sqrt(dx * dx + dy * dy);
+        const float maxReach = thighLen + shinLen - 0.001f;
+        dist = std::clamp(dist, 0.04f, maxReach);
+        dist = std::clamp(dist * 0.72f + maxReach * 0.28f, 0.04f, maxReach);
+        const float cosA = std::clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2.0f * thighLen * dist),
+                                      -1.0f, 1.0f);
+        const float baseAng = std::atan2(dy, dx);
+        const float kneeAng = baseAng + std::acos(cosA);
+        const Vec3 knee = hip + kneeBendDir * (std::cos(kneeAng) * thighLen) + up * (std::sin(kneeAng) * thighLen);
+
+        glColor3f(0.34f, 0.30f, 0.24f);
+        drawSegmentBox(hip, knee, hipRight, 0.028f, 0.028f);
+        const float footPitch = std::clamp(std::atan2(groundFront - groundBack, footLen), -0.70f, 0.70f);
+        const float footRoll = std::clamp(std::atan2(groundRight - groundLeft, footHalfW * 2.0f), -0.60f, 0.60f);
+        Vec3 footForward = normalize(footFacingDir + up * std::tan(footPitch));
+        if (length(footForward) < 1e-4f) {
+            footForward = footFacingDir;
+        }
+        Vec3 footRight = normalize(cross(footForward, up));
+        if (length(footRight) < 1e-4f) {
+            footRight = footRightBasis;
+        }
+        Vec3 footUp = normalize(cross(footRight, footForward) + footRight * std::tan(footRoll));
+        footRight = normalize(cross(footForward, footUp));
+        const Vec3 ankle = footSole + footUp * footH;
+        glColor3f(0.28f, 0.25f, 0.20f);
+        drawSegmentBox(knee, ankle, hipRight, 0.024f, 0.024f);
+        glColor3f(0.22f, 0.22f, 0.24f);
+        const Vec3 footCenter = footSole + footUp * (footH * 0.5f) + footForward * (footLen * 0.12f);
+        drawOrientedBox(footCenter, footRight, footUp, footForward, 0.030f, footH * 0.5f, footLen * 0.5f);
+    };
+    drawLeg(-1.0f, 0.0f);
+    drawLeg(1.0f, 3.1415926f);
+
+    const float torsoY = player_.position.y + 0.74f + breathBodyYOffset_;
+    const float torsoHalfHeight = 0.16f;
+    glColor3f(0.82f, 0.24f, 0.24f);
+    drawOrientedBox(Vec3{player_.position.x, torsoY, player_.position.z}, torsoRight, up, torsoForward, 0.072f, torsoHalfHeight,
+                    0.046f);
+
+    glColor3f(0.90f, 0.78f, 0.66f);
+    const Vec3 neckBase{player_.position.x, torsoY + torsoHalfHeight, player_.position.z};
+    const Vec3 neckTop = neckBase + up * 0.065f;
+    drawSegmentBox(neckBase, neckTop, torsoRight, 0.018f, 0.018f);
+    const Vec3 headLookForward = normalize(Vec3{
+        -std::sin(player_.yaw) * std::cos(player_.pitch),
+        std::sin(player_.pitch),
+        -std::cos(player_.yaw) * std::cos(player_.pitch),
+    });
+    Vec3 headRight = normalize(cross(headLookForward, up));
+    if (length(headRight) < 1e-4f) {
+        headRight = torsoRight;
+    }
+    Vec3 headUp = normalize(cross(headRight, headLookForward));
+    if (length(headUp) < 1e-4f) {
+        headUp = up;
+    }
+    drawOrientedBox(neckTop + headUp * 0.058f, headRight, headUp, headLookForward, 0.062f, 0.070f, 0.062f);
+
+    auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
+        const float armBreath = std::sin(breathPhase_ + armSwingPhase) * 0.003f;
+        const float armBreathForward = std::sin(breathPhase_ + armSwingPhase + 0.8f) * 0.002f;
+        const float handSwing = std::sin(phase + armSwingPhase) * (0.040f * walkIntensity);
+        const Vec3 shoulder =
+            Vec3{player_.position.x, torsoY + torsoHalfHeight * 0.74f, player_.position.z} + torsoRight * (0.086f * sideSign) +
+            up * armBreath + torsoForward * (armBreathForward + handSwing);
+        const float swing = std::sin(phase + armSwingPhase) * (0.038f * walkIntensity);
+        const Vec3 armDir = normalize((up * -0.86f) + torsoForward * (0.22f + swing * 1.05f));
+        const Vec3 elbowDir = normalize(armDir + torsoRight * (0.07f * sideSign) - torsoForward * 0.10f);
+        const Vec3 forearmDir = normalize(armDir - torsoRight * (0.05f * sideSign) - torsoForward * 0.05f);
+        const Vec3 elbow = shoulder + elbowDir * 0.176f - torsoForward * 0.028f;
+        const Vec3 wrist = elbow + forearmDir * 0.156f;
+
+        glColor3f(rCol * 0.72f, gCol * 0.72f, bCol * 0.72f);
+        drawSegmentBox(shoulder, elbow, torsoForward, 0.022f, 0.022f);
+        glColor3f(rCol * 0.78f, gCol * 0.78f, bCol * 0.78f);
+        drawSegmentBox(elbow, wrist, torsoForward, 0.019f, 0.019f);
+
+        const Vec3 palmForward = normalize(forearmDir + up * -0.03f);
+        const Vec3 palmRight = torsoRight * sideSign;
+        Vec3 palmUp = normalize(cross(palmRight, palmForward));
+        if (length(palmUp) < 1e-4f) {
+            palmUp = up;
+        }
+        const Vec3 palmCenter = wrist + palmForward * 0.026f + palmUp * 0.008f;
+        glColor3f(rCol * 0.88f, gCol * 0.88f, bCol * 0.88f);
+        drawOrientedBox(palmCenter, palmRight, palmUp, palmForward, 0.034f, 0.022f, 0.028f);
+    };
     drawArmAndFist(-1.0f, 0.0f, 0.82f, 0.24f, 0.24f);
     drawArmAndFist(1.0f, 3.1415926f, 0.82f, 0.24f, 0.24f);
 }
@@ -2098,7 +2380,7 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     }
     const Vec3 hipRight = bodyRight;
     const float phase = remoteLegPhase_;
-    const float stride = 0.120f * walkIntensity;
+    const float stride = 0.165f * walkIntensity;
     const float liftAmp = 0.030f * walkIntensity;
     const float facingDot = std::clamp(dot(footFacingDir, faceForward), -1.0f, 1.0f);
     const float turnStrength = std::clamp((1.0f - facingDot) / 0.55f, 0.0f, 1.0f);
@@ -2135,11 +2417,11 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
         float lift = 0.0f;
         if (normCycle < stanceRatio) {
             const float t = normCycle / stanceRatio;
-            footForwardOffset = (0.45f - 0.90f * t) * stride;
+            footForwardOffset = (0.62f - 1.24f * t) * stride;
             lift = 0.0f;
         } else {
             const float t = (normCycle - stanceRatio) / (1.0f - stanceRatio);
-            footForwardOffset = (-0.45f + 0.90f * t) * stride;
+            footForwardOffset = (-0.62f + 1.24f * t) * stride;
             lift = std::sin(t * 3.1415926f) * (liftAmp * 0.85f) * liftScale;
         }
         const float turnLiftPhase = std::sin(remoteTurnStepPhase_ + phaseOffset);
@@ -2173,7 +2455,7 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
         const float maxReach = thighLen + shinLen - 0.001f;
         dist = std::clamp(dist, 0.04f, maxReach);
         // Keep knees a bit straighter by biasing leg extension toward max reach.
-        dist = std::clamp(dist * 0.82f + maxReach * 0.18f, 0.04f, maxReach);
+        dist = std::clamp(dist * 0.72f + maxReach * 0.28f, 0.04f, maxReach);
 
         const float cosA = std::clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2.0f * thighLen * dist),
                                       -1.0f, 1.0f);
@@ -2216,7 +2498,6 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     const Vec3 neckBase{renderPos.x, torsoY + torsoHalfHeight, renderPos.z};
     const Vec3 neckTop = neckBase + up * 0.065f;
     drawSegmentBox(neckBase, neckTop, renderBodyRight, 0.018f, 0.018f);
-
     // Head
     glColor3f(0.90f, 0.78f, 0.66f);
     const Vec3 headLookForward = normalize(Vec3{
@@ -2236,49 +2517,33 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     drawOrientedBox(headCenter, headRight, headUp, headLookForward, 0.062f, 0.070f, 0.062f);
 
     auto drawArmAndFist = [&](float sideSign, float armSwingPhase, float rCol, float gCol, float bCol) {
+        const float armBreath = std::sin(remoteBreathPhase_ + armSwingPhase) * 0.003f;
+        const float armBreathForward = std::sin(remoteBreathPhase_ + armSwingPhase + 0.8f) * 0.002f;
+        const float handSwing = std::sin(phase + armSwingPhase) * (0.040f * walkIntensity);
         const Vec3 shoulder =
-            Vec3{renderPos.x, torsoY + torsoHalfHeight * 0.74f, renderPos.z} + renderBodyRight * (0.086f * sideSign);
-        const float swing = std::sin(phase + armSwingPhase) * (0.030f * walkIntensity);
-        Vec3 armDir = normalize((up * -0.82f) + renderBodyForward * (0.21f + swing * 0.8f));
-        Vec3 elbow = shoulder + armDir * 0.178f;
-        Vec3 wrist = elbow + armDir * 0.158f;
+            Vec3{renderPos.x, torsoY + torsoHalfHeight * 0.74f, renderPos.z} + renderBodyRight * (0.086f * sideSign) +
+            up * armBreath + renderBodyForward * (armBreathForward + handSwing);
+        const float swing = std::sin(phase + armSwingPhase) * (0.038f * walkIntensity);
+        const Vec3 armDir = normalize((up * -0.86f) + renderBodyForward * (0.22f + swing * 1.05f));
+        const Vec3 elbowDir = normalize(armDir + renderBodyRight * (0.07f * sideSign) - renderBodyForward * 0.10f);
+        const Vec3 forearmDir = normalize(armDir - renderBodyRight * (0.05f * sideSign) - renderBodyForward * 0.05f);
+        const Vec3 elbow = shoulder + elbowDir * 0.176f - renderBodyForward * 0.028f;
+        const Vec3 wrist = elbow + forearmDir * 0.156f;
 
         glColor3f(rCol * 0.72f, gCol * 0.72f, bCol * 0.72f);
         drawSegmentBox(shoulder, elbow, renderBodyForward, 0.022f, 0.022f); // upper arm
         glColor3f(rCol * 0.78f, gCol * 0.78f, bCol * 0.78f);
         drawSegmentBox(elbow, wrist, renderBodyForward, 0.019f, 0.019f); // forearm
 
-        const Vec3 palmForward = normalize(renderBodyForward + up * -0.18f);
+        const Vec3 palmForward = normalize(forearmDir + up * -0.03f);
         const Vec3 palmRight = renderBodyRight * sideSign;
         Vec3 palmUp = normalize(cross(palmRight, palmForward));
         if (length(palmUp) < 1e-4f) {
             palmUp = up;
         }
-        const Vec3 palmCenter = wrist + palmForward * 0.024f + palmUp * 0.010f;
+        const Vec3 palmCenter = wrist + palmForward * 0.026f + palmUp * 0.008f;
         glColor3f(rCol * 0.88f, gCol * 0.88f, bCol * 0.88f);
         drawOrientedBox(palmCenter, palmRight, palmUp, palmForward, 0.034f, 0.022f, 0.028f); // palm
-
-        const Vec3 fingerDir1 = normalize(palmForward * 0.62f - palmUp * 0.78f);
-        const Vec3 fingerDir2 = normalize(palmForward * 0.14f - palmUp * 0.99f);
-        const float fingerHalf = 0.0072f;
-        const std::array<float, 4> fingerOffsets{-0.020f, -0.007f, 0.007f, 0.020f};
-        for (float off : fingerOffsets) {
-            const Vec3 base = palmCenter + palmRight * off + palmForward * 0.013f;
-            const Vec3 mid = base + fingerDir1 * 0.022f;
-            const Vec3 tip = mid + fingerDir2 * 0.017f;
-            glColor3f(rCol * 0.92f, gCol * 0.92f, bCol * 0.92f);
-            drawSegmentBox(base, mid, palmRight, fingerHalf, fingerHalf); // finger bone 1
-            drawSegmentBox(mid, tip, palmRight, fingerHalf * 0.92f, fingerHalf * 0.92f); // finger bone 2
-        }
-
-        // Thumb (separate bone chain for fist pose).
-        const Vec3 thumbBase = palmCenter + palmRight * (0.032f) + palmForward * -0.006f;
-        const Vec3 thumbDir1 = normalize(palmRight * 0.50f + palmForward * 0.10f - palmUp * 1.12f);
-        const Vec3 thumbDir2 = normalize(palmRight * 0.22f + palmForward * 0.04f - palmUp * 1.24f);
-        const Vec3 thumbMid = thumbBase + thumbDir1 * 0.023f;
-        const Vec3 thumbTip = thumbMid + thumbDir2 * 0.018f;
-        drawSegmentBox(thumbBase, thumbMid, palmForward, 0.0078f, 0.0078f); // thumb bone 1
-        drawSegmentBox(thumbMid, thumbTip, palmForward, 0.0072f, 0.0072f); // thumb bone 2
     };
 
     drawArmAndFist(-1.0f, 0.0f, 0.82f, 0.24f, 0.24f);
