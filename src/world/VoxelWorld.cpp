@@ -269,6 +269,19 @@ int VoxelWorld::columnTop(int x, int z) const {
     return static_cast<int>(it->second.topHeights[static_cast<size_t>(lx + lz * chunkSize_)]);
 }
 
+int VoxelWorld::solidColumnTop(int x, int z) const {
+    const int top = columnTop(x, z);
+    if (top < 0) {
+        return -1;
+    }
+    for (int y = top; y >= 0; --y) {
+        if (voxelAt(x, y, z) == kVoxelGround) {
+            return y;
+        }
+    }
+    return -1;
+}
+
 uint8_t VoxelWorld::voxelAt(int x, int y, int z) const {
     if (y < 0 || y >= height_) {
         return kVoxelAir;

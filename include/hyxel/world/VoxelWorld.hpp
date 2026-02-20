@@ -20,6 +20,7 @@ class VoxelWorld {
     int loadRadiusChunks() const { return loadRadiusChunks_; }
     bool hasChunkDataAt(int x, int z) const;
     int columnTop(int x, int z) const;
+    int solidColumnTop(int x, int z) const;
     uint8_t voxelAt(int x, int y, int z) const;
     bool isSolid(int x, int y, int z) const;
     int width() const { return width_; }

@@ -41,6 +41,9 @@ constexpr float kNoClipBoostMultiplier = 2.1f;
 constexpr float kJumpSpeed = 1.15f;
 constexpr float kGravity = 2.6f;
 constexpr float kMaxFallSpeed = 3.8f;
+constexpr float kLegTurnStartDegrees = 28.0f;
+constexpr float kLegTurnAlignSpeed = 6.0f;
+constexpr float kBreathBaseRateHz = 0.85f;
 constexpr int kMaxClimbSliderVoxels = 8;
 constexpr uint16_t kLocalPort = 25565;
 
@@ -48,8 +51,20 @@ struct NetPlayerPacket {
     float x;
     float y;
     float z;
+    float feetY;
     float yaw;
     float pitch;
+    float moveSpeed;
+    float frameMoveSpeed;
+    float footDirX;
+    float footDirY;
+    float footDirZ;
+    float legFacingX;
+    float legFacingY;
+    float legFacingZ;
+    float legPhase;
+    float turnStepPhase;
+    uint8_t grounded;
 };
 
 std::array<uint8_t, 7> glyphFor(char c) {
@@ -290,6 +305,114 @@ void formatBytesReadable(long long bytes, char* out, size_t outSize) {
         ++unit;
     }
     std::snprintf(out, outSize, "%.1f %s", value, units[unit]);
+}
+
+float sampleSurfaceY(const VoxelWorld& world, float blockSize, float x, float z, float fallbackFeetY) {
+    const float invBlockSize = 1.0f / blockSize;
+    const int vx = static_cast<int>(std::floor(x * invBlockSize));
+    const int vz = static_cast<int>(std::floor(z * invBlockSize));
+    if (!world.hasChunkDataAt(vx, vz)) {
+        return fallbackFeetY;
+    }
+    const int top = world.solidColumnTop(vx, vz);
+    if (top < 0) {
+        return fallbackFeetY;
+    }
+    return static_cast<float>(top + 1) * blockSize;
+}
+
+bool sampleFootprintGroundY(const VoxelWorld& world, float blockSize, float x, float z, float radius, float& outGroundY) {
+    const float invBlockSize = 1.0f / blockSize;
+    const int cx = static_cast<int>(std::floor(x * invBlockSize));
+    const int cz = static_cast<int>(std::floor(z * invBlockSize));
+    if (!world.hasChunkDataAt(cx, cz)) {
+        return false;
+    }
+    const int centerTop = world.solidColumnTop(cx, cz);
+    if (centerTop < 0) {
+        return false;
+    }
+    const float centerY = static_cast<float>(centerTop + 1) * blockSize;
+
+    // Prefer center support; allow nearby slightly higher support (small step only).
+    float chosenY = centerY;
+    const float maxStepUp = blockSize * 1.30f;
+    const std::array<Vec3, 4> corners{
+        Vec3{x - radius, 0.0f, z - radius},
+        Vec3{x + radius, 0.0f, z - radius},
+        Vec3{x - radius, 0.0f, z + radius},
+        Vec3{x + radius, 0.0f, z + radius},
+    };
+    for (const Vec3& s : corners) {
+        const int vx = static_cast<int>(std::floor(s.x * invBlockSize));
+        const int vz = static_cast<int>(std::floor(s.z * invBlockSize));
+        if (!world.hasChunkDataAt(vx, vz)) {
+            continue;
+        }
+        const int top = world.solidColumnTop(vx, vz);
+        if (top < 0) {
+            continue;
+        }
+        const float gy = static_cast<float>(top + 1) * blockSize;
+        if (gy > chosenY && (gy - centerY) <= maxStepUp) {
+            chosenY = gy;
+        }
+    }
+    outGroundY = chosenY;
+    return true;
+}
+
+void drawOrientedBox(const Vec3& center, const Vec3& axisX, const Vec3& axisY, const Vec3& axisZ, float hx, float hy, float hz) {
+    const Vec3 vx = axisX * hx;
+    const Vec3 vy = axisY * hy;
+    const Vec3 vz = axisZ * hz;
+
+    const Vec3 p000 = center - vx - vy - vz;
+    const Vec3 p001 = center - vx - vy + vz;
+    const Vec3 p010 = center - vx + vy - vz;
+    const Vec3 p011 = center - vx + vy + vz;
+    const Vec3 p100 = center + vx - vy - vz;
+    const Vec3 p101 = center + vx - vy + vz;
+    const Vec3 p110 = center + vx + vy - vz;
+    const Vec3 p111 = center + vx + vy + vz;
+
+    glBegin(GL_QUADS);
+    glVertex3f(p001.x, p001.y, p001.z); glVertex3f(p101.x, p101.y, p101.z); glVertex3f(p111.x, p111.y, p111.z); glVertex3f(p011.x, p011.y, p011.z);
+    glVertex3f(p100.x, p100.y, p100.z); glVertex3f(p000.x, p000.y, p000.z); glVertex3f(p010.x, p010.y, p010.z); glVertex3f(p110.x, p110.y, p110.z);
+    glVertex3f(p000.x, p000.y, p000.z); glVertex3f(p001.x, p001.y, p001.z); glVertex3f(p011.x, p011.y, p011.z); glVertex3f(p010.x, p010.y, p010.z);
+    glVertex3f(p101.x, p101.y, p101.z); glVertex3f(p100.x, p100.y, p100.z); glVertex3f(p110.x, p110.y, p110.z); glVertex3f(p111.x, p111.y, p111.z);
+    glVertex3f(p010.x, p010.y, p010.z); glVertex3f(p011.x, p011.y, p011.z); glVertex3f(p111.x, p111.y, p111.z); glVertex3f(p110.x, p110.y, p110.z);
+    glVertex3f(p001.x, p001.y, p001.z); glVertex3f(p000.x, p000.y, p000.z); glVertex3f(p100.x, p100.y, p100.z); glVertex3f(p101.x, p101.y, p101.z);
+    glEnd();
+}
+
+void drawSegmentBox(const Vec3& a, const Vec3& b, const Vec3& sideHint, float hx, float hz) {
+    const Vec3 axisY = normalize(b - a);
+    Vec3 axisX = normalize(cross(sideHint, axisY));
+    if (length(axisX) < 1e-4f) {
+        axisX = normalize(cross(Vec3{0.0f, 1.0f, 0.0f}, axisY));
+    }
+    if (length(axisX) < 1e-4f) {
+        axisX = Vec3{1.0f, 0.0f, 0.0f};
+    }
+    Vec3 axisZ = normalize(cross(axisY, axisX));
+    if (length(axisZ) < 1e-4f) {
+        axisZ = Vec3{0.0f, 0.0f, 1.0f};
+    }
+    const Vec3 center = (a + b) * 0.5f;
+    const float hy = std::max(0.0001f, length(b - a) * 0.5f);
+    drawOrientedBox(center, axisX, axisY, axisZ, hx, hy, hz);
+}
+
+float angleDelta(float from, float to) {
+    constexpr float kPi = 3.1415926535f;
+    float d = std::fmod(to - from, 2.0f * kPi);
+    if (d > kPi) {
+        d -= 2.0f * kPi;
+    } else if (d < -kPi) {
+        d += 2.0f * kPi;
+    }
+    return d;
 }
 
 } // namespace
@@ -674,7 +797,7 @@ void Game::processInput(float dt) {
         isCrouching_ = false;
     }
 
-    const float moveSpeed = isCrouching_ ? kCrouchMoveSpeed : kMoveSpeed;
+    const float baseMoveSpeed = isCrouching_ ? kCrouchMoveSpeed : kMoveSpeed;
 
     const Vec3 forward = {-std::sin(player_.yaw), 0.0f, -std::cos(player_.yaw)};
     const Vec3 right = {-forward.z, 0.0f, forward.x};
@@ -693,7 +816,17 @@ void Game::processInput(float dt) {
         moveDir += right * -1.0f;
     }
 
+    const bool pressW = keys[SDL_SCANCODE_W];
+    const bool pressS = keys[SDL_SCANCODE_S];
+    localFeetRotateWithMove_ = pressW && !pressS;
+
     const float playerHeight = currentPlayerHeight();
+    float moveSpeed = baseMoveSpeed;
+    const bool movingInput = (moveDir.x * moveDir.x + moveDir.z * moveDir.z) > 0.0001f;
+    if (movingInput && hasGroundContact(player_.position) && !isCrouching_) {
+        const float stepPulse = std::max(0.0f, std::sin(localLegPhase_));
+        moveSpeed *= (0.90f + stepPulse * 0.16f);
+    }
     const bool hasHeadroomToJump = hasJumpHeadroom(player_.position, playerHeight);
     if (keys[SDL_SCANCODE_SPACE] && isGrounded_ && hasHeadroomToJump) {
         verticalVelocity_ = kJumpSpeed;
@@ -789,7 +922,7 @@ void Game::processInput(float dt) {
                 if (!world_.hasChunkDataAt(vx, vz)) {
                     continue;
                 }
-                const int top = world_.columnTop(vx, vz);
+                const int top = world_.solidColumnTop(vx, vz);
                 if (top < 0) {
                     continue;
                 }
@@ -812,6 +945,63 @@ void Game::processInput(float dt) {
             }
         }
     }
+
+    // Ground adaptation: step down small drops, but fall on bigger ledges.
+    if (!noclipEnabled_ && verticalVelocity_ <= 0.0f && (isGrounded_ || hasGroundContact(player_.position))) {
+        const float invBlockSize = 1.0f / kBlockSize;
+        const float sampleRadius = std::max(0.0f, kPlayerRadius - (kBlockSize * 0.25f));
+        const int centerVx = static_cast<int>(std::floor(player_.position.x * invBlockSize));
+        const int centerVz = static_cast<int>(std::floor(player_.position.z * invBlockSize));
+        float centerGroundY = -1000000.0f;
+        if (world_.hasChunkDataAt(centerVx, centerVz)) {
+            const int centerTop = world_.solidColumnTop(centerVx, centerVz);
+            if (centerTop >= 0) {
+                centerGroundY = static_cast<float>(centerTop + 1) * kBlockSize;
+            }
+        }
+        const std::array<Vec3, 5> samples{
+            Vec3{player_.position.x, player_.position.y, player_.position.z},
+            Vec3{player_.position.x - sampleRadius, player_.position.y, player_.position.z - sampleRadius},
+            Vec3{player_.position.x + sampleRadius, player_.position.y, player_.position.z - sampleRadius},
+            Vec3{player_.position.x - sampleRadius, player_.position.y, player_.position.z + sampleRadius},
+            Vec3{player_.position.x + sampleRadius, player_.position.y, player_.position.z + sampleRadius},
+        };
+
+        float bestGroundY = -1000000.0f;
+        for (const Vec3& s : samples) {
+            const int vx = static_cast<int>(std::floor(s.x * invBlockSize));
+            const int vz = static_cast<int>(std::floor(s.z * invBlockSize));
+            if (!world_.hasChunkDataAt(vx, vz)) {
+                continue;
+            }
+            const int top = world_.solidColumnTop(vx, vz);
+            if (top < 0) {
+                continue;
+            }
+            const float groundY = static_cast<float>(top + 1) * kBlockSize;
+            if (groundY > bestGroundY) {
+                bestGroundY = groundY;
+            }
+        }
+
+        if (bestGroundY > -999999.0f || centerGroundY > -999999.0f) {
+            const float targetGroundY = (centerGroundY > -999999.0f) ? centerGroundY : bestGroundY;
+            const float drop = player_.position.y - targetGroundY;
+            const float maxStepDown = kBlockSize * 1.25f;   // follow small 1-voxel downs
+            const float forceFallDrop = kBlockSize * 2.2f;  // larger drops must fall
+            if (drop > 0.0005f && drop <= maxStepDown) {
+                Vec3 down = player_.position;
+                down.y = targetGroundY;
+                if (!collidesAt(down, playerHeight)) {
+                    player_.position = down;
+                    verticalVelocity_ = 0.0f;
+                    isGrounded_ = true;
+                }
+            } else if (drop > forceFallDrop) {
+                isGrounded_ = false;
+            }
+        }
+    }
 }
 
 void Game::update(float dt) {
@@ -828,6 +1018,87 @@ void Game::update(float dt) {
         return;
     }
 
+    if (dt > 0.0001f && hasLastLocalPosition_) {
+        const float dx = player_.position.x - lastLocalPosition_.x;
+        const float dz = player_.position.z - lastLocalPosition_.z;
+        const float speed = std::sqrt(dx * dx + dz * dz) / dt;
+        localFrameMoveSpeed_ = speed;
+        localMoveSpeed_ = localMoveSpeed_ * 0.75f + speed * 0.25f;
+        if (speed > 0.0001f) {
+            Vec3 dir = normalize(Vec3{dx, 0.0f, dz});
+            localMoveDir_ = normalize(localMoveDir_ * 0.70f + dir * 0.30f);
+        }
+    } else if (!hasLastLocalPosition_) {
+        hasLastLocalPosition_ = true;
+        localFrameMoveSpeed_ = 0.0f;
+        localMoveSpeed_ = 0.0f;
+    } else {
+        localFrameMoveSpeed_ = 0.0f;
+    }
+    const bool localWalkingNow = localFrameMoveSpeed_ > 0.10f;
+    {
+        if (localWalkingNow) {
+            const Vec3 targetDir = localMoveDir_;
+            const float turnBoost = (dot(localFootDir_, targetDir) < 0.0f) ? 2.2f : 1.0f;
+            const float alpha = std::clamp(dt * 3.0f * turnBoost, 0.0f, 1.0f);
+            localFootDir_ = normalize(localFootDir_ * (1.0f - alpha) + targetDir * alpha);
+        }
+    }
+    {
+        const Vec3 bodyForward{-std::sin(player_.yaw), 0.0f, -std::cos(player_.yaw)};
+        const float startTurnDot = std::cos(kLegTurnStartDegrees * 0.0174532925f);
+        const Vec3 currentFacing = normalize(localLegFacingDir_);
+        // Never rotate legs from movement direction; only realign to body after view turns enough.
+        const float facingDot = dot(currentFacing, bodyForward);
+        if (facingDot < 0.995f) {
+            const float alpha = std::clamp(dt * kLegTurnAlignSpeed, 0.0f, 1.0f);
+            localLegFacingDir_ = normalize(currentFacing * (1.0f - alpha) + bodyForward * alpha);
+        }
+        const bool turnInPlace = !localWalkingNow && facingDot < startTurnDot;
+        if (turnInPlace) {
+            localTurnStepPhase_ += dt * (7.0f + (1.0f - facingDot) * 4.0f);
+        } else {
+            localTurnStepPhase_ = std::fmod(localTurnStepPhase_, 6.2831853f);
+        }
+        while (localTurnStepPhase_ > 6.2831853f) {
+            localTurnStepPhase_ -= 6.2831853f;
+        }
+    }
+
+    const float localWalkIntensity = std::clamp(localMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+    if (localWalkIntensity > 0.03f) {
+        localLegPhase_ += dt * (4.0f + 4.5f * localWalkIntensity);
+    }
+    while (localLegPhase_ > 6.2831853f) {
+        localLegPhase_ -= 6.2831853f;
+    }
+    {
+        const bool groundedWalk = isGrounded_ && !noclipEnabled_ && localWalkIntensity > 0.04f;
+        const float targetY = groundedWalk ? std::sin(localLegPhase_ * 2.0f) * (0.010f * localWalkIntensity) : 0.0f;
+        const float targetPitch = groundedWalk ? std::sin(localLegPhase_ * 2.0f + 0.8f) * (0.010f * localWalkIntensity) : 0.0f;
+        const float targetYaw = groundedWalk ? std::sin(localLegPhase_) * (0.008f * localWalkIntensity) : 0.0f;
+        const float smooth = std::clamp(dt * 12.0f, 0.0f, 1.0f);
+        walkBobYOffset_ += (targetY - walkBobYOffset_) * smooth;
+        walkBobPitchOffset_ += (targetPitch - walkBobPitchOffset_) * smooth;
+        walkBobYawOffset_ += (targetYaw - walkBobYawOffset_) * smooth;
+    }
+    {
+        const float breathRate = (isCrouching_ ? 1.05f : 1.0f) * kBreathBaseRateHz * 6.2831853f;
+        breathPhase_ += dt * breathRate;
+        while (breathPhase_ > 6.2831853f) {
+            breathPhase_ -= 6.2831853f;
+        }
+        const float motionDampen = std::clamp(localWalkIntensity * 1.25f, 0.0f, 0.85f);
+        const float amp = (isCrouching_ ? 0.0048f : 0.0038f) * (1.0f - motionDampen);
+        const float targetBreathY = std::sin(breathPhase_) * amp;
+        const float targetBreathPitch = std::sin(breathPhase_ + 1.2f) * (amp * 1.35f);
+        const float targetBodyY = std::sin(breathPhase_) * (amp * 0.75f);
+        const float smooth = std::clamp(dt * 7.0f, 0.0f, 1.0f);
+        breathYOffset_ += (targetBreathY - breathYOffset_) * smooth;
+        breathPitchOffset_ += (targetBreathPitch - breathPitchOffset_) * smooth;
+        breathBodyYOffset_ += (targetBodyY - breathBodyYOffset_) * smooth;
+    }
+
     climbCooldownTimer_ = std::max(0.0f, climbCooldownTimer_ - dt);
 
     const float streamInterval = performanceMode_ ? 0.05f
@@ -840,9 +1111,78 @@ void Game::update(float dt) {
     }
     syncMultiplayer();
 
+    if (remoteVisible_ && hasRemoteTarget_) {
+        const float alpha = 1.0f - std::exp(-dt * 14.0f);
+        remotePlayer_.position += (remoteTargetPosition_ - remotePlayer_.position) * alpha;
+        // Grounded remote players should not keep delayed/interpolated vertical offset.
+        if (remoteGrounded_) {
+            remotePlayer_.position.y = remoteTargetPosition_.y;
+        }
+        remotePlayer_.yaw += angleDelta(remotePlayer_.yaw, remoteTargetYaw_) * alpha;
+        remotePlayer_.pitch += (remoteTargetPitch_ - remotePlayer_.pitch) * alpha;
+    }
+    const bool remoteAnimFresh = (SDL_GetTicks() - lastRemoteUpdateTicks_) <= 200;
+    if (!remoteAnimFresh) {
+        remoteFrameMoveSpeed_ = std::max(0.0f, remoteFrameMoveSpeed_ - dt * 2.5f);
+        const bool remoteWalkingNow = remoteFrameMoveSpeed_ > 0.10f;
+        remoteMoveSpeed_ = std::max(0.0f, remoteMoveSpeed_ - dt * 1.2f);
+        {
+            if (remoteWalkingNow) {
+                const Vec3 targetDir = remoteMoveDir_;
+                const float turnBoost = (dot(remoteFootDir_, targetDir) < 0.0f) ? 2.2f : 1.0f;
+                const float alpha = std::clamp(dt * 3.0f * turnBoost, 0.0f, 1.0f);
+                remoteFootDir_ = normalize(remoteFootDir_ * (1.0f - alpha) + targetDir * alpha);
+            }
+        }
+        {
+            const Vec3 bodyForward{-std::sin(remotePlayer_.yaw), 0.0f, -std::cos(remotePlayer_.yaw)};
+            const float startTurnDot = std::cos(kLegTurnStartDegrees * 0.0174532925f);
+            const Vec3 currentFacing = normalize(remoteLegFacingDir_);
+            const float facingDot = dot(currentFacing, bodyForward);
+            if (facingDot < 0.995f) {
+                const float alpha = std::clamp(dt * kLegTurnAlignSpeed, 0.0f, 1.0f);
+                remoteLegFacingDir_ = normalize(currentFacing * (1.0f - alpha) + bodyForward * alpha);
+            }
+            const bool turnInPlace = !remoteWalkingNow && facingDot < startTurnDot;
+            if (turnInPlace) {
+                remoteTurnStepPhase_ += dt * (6.5f + (1.0f - facingDot) * 3.5f);
+            } else {
+                remoteTurnStepPhase_ = std::fmod(remoteTurnStepPhase_, 6.2831853f);
+            }
+            while (remoteTurnStepPhase_ > 6.2831853f) {
+                remoteTurnStepPhase_ -= 6.2831853f;
+            }
+        }
+        const float remoteWalkIntensity = std::clamp(remoteMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+        if (remoteWalkIntensity > 0.03f) {
+            remoteLegPhase_ += dt * (3.8f + 4.2f * remoteWalkIntensity);
+        }
+        while (remoteLegPhase_ > 6.2831853f) {
+            remoteLegPhase_ -= 6.2831853f;
+        }
+    }
+    {
+        const float remoteWalkIntensity = std::clamp(remoteMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+        remoteBreathPhase_ += dt * (kBreathBaseRateHz * 6.2831853f);
+        while (remoteBreathPhase_ > 6.2831853f) {
+            remoteBreathPhase_ -= 6.2831853f;
+        }
+        const float motionDampen = std::clamp(remoteWalkIntensity * 1.25f, 0.0f, 0.85f);
+        const float amp = 0.0036f * (1.0f - motionDampen);
+        const float targetBodyY = std::sin(remoteBreathPhase_) * (amp * 0.80f);
+        const float smooth = std::clamp(dt * 7.0f, 0.0f, 1.0f);
+        remoteBreathBodyYOffset_ += (targetBodyY - remoteBreathBodyYOffset_) * smooth;
+    }
+
     if (noclipEnabled_) {
         verticalVelocity_ = 0.0f;
         isGrounded_ = false;
+        lastLocalPosition_ = player_.position;
+        hasLastLocalPosition_ = true;
+        walkBobYOffset_ = 0.0f;
+        walkBobPitchOffset_ = 0.0f;
+        walkBobYawOffset_ = 0.0f;
+        localFeetRotateWithMove_ = false;
         return;
     }
 
@@ -865,6 +1205,28 @@ void Game::update(float dt) {
         isGrounded_ = true;
     }
 
+    // Keep capsule feet aligned to terrain when we're effectively grounded.
+    if (isGrounded_ && verticalVelocity_ <= 0.0f) {
+        const float invBlockSize = 1.0f / kBlockSize;
+        const int vx = static_cast<int>(std::floor(player_.position.x * invBlockSize));
+        const int vz = static_cast<int>(std::floor(player_.position.z * invBlockSize));
+        if (world_.hasChunkDataAt(vx, vz)) {
+            const int top = world_.solidColumnTop(vx, vz);
+            if (top >= 0) {
+                const float groundY = static_cast<float>(top + 1) * kBlockSize;
+                const float dy = player_.position.y - groundY;
+                if (dy > 0.0005f && dy < (kBlockSize * 2.2f)) {
+                    Vec3 snapped = player_.position;
+                    snapped.y = groundY;
+                    if (!collidesAt(snapped, playerHeight)) {
+                        player_.position = snapped;
+                        verticalVelocity_ = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
     const float minY = kBlockSize * 0.5f;
     const float maxY = std::max(minY, static_cast<float>(world_.height()) * kBlockSize + 4.0f);
     player_.position.y = std::clamp(player_.position.y, minY, maxY);
@@ -876,19 +1238,36 @@ void Game::update(float dt) {
     } else {
         ++stuckFrames_;
 
-        // Avoid immediate hard snap-back; try a tiny upward nudge first.
-        if (stuckFrames_ <= 2) {
-            Vec3 nudge = player_.position;
-            nudge.y += kBlockSize * 0.6f;
-            if (!collidesAt(nudge, playerHeight)) {
-                player_.position = nudge;
-                verticalVelocity_ = 0.0f;
-                isGrounded_ = false;
-                return;
+        // Resolve overlaps locally first: try a set of small upward/lateral nudges.
+        if (stuckFrames_ <= 4) {
+            const float n = kBlockSize * 0.7f;
+            const std::array<Vec3, 12> offsets{
+                Vec3{0.0f, n, 0.0f},
+                Vec3{ n, 0.0f, 0.0f},
+                Vec3{-n, 0.0f, 0.0f},
+                Vec3{0.0f, 0.0f,  n},
+                Vec3{0.0f, 0.0f, -n},
+                Vec3{ n, n, 0.0f},
+                Vec3{-n, n, 0.0f},
+                Vec3{0.0f, n,  n},
+                Vec3{0.0f, n, -n},
+                Vec3{ n, n,  n},
+                Vec3{-n, n, -n},
+                Vec3{ n, n, -n},
+            };
+            for (const Vec3& off : offsets) {
+                Vec3 candidate = player_.position + off;
+                if (!collidesAt(candidate, playerHeight)) {
+                    player_.position = candidate;
+                    verticalVelocity_ = 0.0f;
+                    isGrounded_ = hasGroundContact(player_.position);
+                    stuckFrames_ = 0;
+                    return;
+                }
             }
         }
 
-        if (stuckFrames_ >= 3 && hasLastSafePosition_) {
+        if (stuckFrames_ >= 5 && hasLastSafePosition_) {
             player_.position = lastSafePosition_;
             verticalVelocity_ = 0.0f;
             isGrounded_ = true;
@@ -900,6 +1279,9 @@ void Game::update(float dt) {
             isGrounded_ = false;
         }
     }
+
+    lastLocalPosition_ = player_.position;
+    hasLastLocalPosition_ = true;
 }
 
 void Game::updatePerformanceStats(float dt) {
@@ -939,9 +1321,12 @@ void Game::render() {
 
     if (scene_ == Scene::InGame) {
         Player camera = player_;
-        camera.position.y += currentEyeHeight();
+        camera.position.y += currentEyeHeight() + walkBobYOffset_ + breathYOffset_;
+        camera.pitch += walkBobPitchOffset_ + breathPitchOffset_;
+        camera.yaw += walkBobYawOffset_;
         renderer_.syncAndRender(world_, camera, w, h);
         renderRemotePlayer(camera, w, h);
+        renderLocalPlayerLegs(w, h);
         renderHud(w, h);
     } else if (scene_ == Scene::MainMenu) {
         glDisable(GL_DEPTH_TEST);
@@ -996,7 +1381,33 @@ void Game::startGame(PlayMode mode) {
     isGrounded_ = false;
     isCrouching_ = false;
     remoteVisible_ = false;
+    remoteGrounded_ = false;
+    remoteAuthoritativeFeetY_ = 0.0f;
     lastRemoteUpdateTicks_ = 0;
+    hasRemoteTarget_ = false;
+    hasLastRemotePosition_ = false;
+    remoteMoveSpeed_ = 0.0f;
+    remoteFrameMoveSpeed_ = 0.0f;
+    remoteMoveDir_ = {0.0f, 0.0f, -1.0f};
+    remoteFootDir_ = {0.0f, 0.0f, -1.0f};
+    remoteLegFacingDir_ = {0.0f, 0.0f, -1.0f};
+    remoteLegPhase_ = 0.0f;
+    remoteTurnStepPhase_ = 0.0f;
+    hasLastLocalPosition_ = false;
+    localMoveSpeed_ = 0.0f;
+    localFrameMoveSpeed_ = 0.0f;
+    localMoveDir_ = {0.0f, 0.0f, -1.0f};
+    localFootDir_ = {0.0f, 0.0f, -1.0f};
+    localLegFacingDir_ = {0.0f, 0.0f, -1.0f};
+    localLegPhase_ = 0.0f;
+    localTurnStepPhase_ = 0.0f;
+    breathPhase_ = 0.0f;
+    breathYOffset_ = 0.0f;
+    breathPitchOffset_ = 0.0f;
+    breathBodyYOffset_ = 0.0f;
+    remoteBreathPhase_ = 1.3f;
+    remoteBreathBodyYOffset_ = 0.0f;
+    localFeetRotateWithMove_ = false;
     streamUpdateAccumulator_ = 0.08f;
     stuckFrames_ = 0;
     lastSafePosition_ = player_.position;
@@ -1363,6 +1774,163 @@ void Game::renderHud(int w, int h) {
     end2D();
 }
 
+void Game::renderLocalPlayerLegs(int w, int h) const {
+    const float fovY = 1.0f;
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const float nearPlane = 0.05f;
+    const float farPlane = 220.0f;
+    const float f = 1.0f / std::tan(fovY * 0.5f);
+    const float m00 = f / aspect;
+    const float m11 = f;
+    const float m22 = (farPlane + nearPlane) / (nearPlane - farPlane);
+    const float m23 = (2.0f * farPlane * nearPlane) / (nearPlane - farPlane);
+
+    GLfloat proj[16] = {
+        m00, 0.0f, 0.0f, 0.0f,
+        0.0f, m11, 0.0f, 0.0f,
+        0.0f, 0.0f, m22, -1.0f,
+        0.0f, 0.0f, m23, 0.0f,
+    };
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadMatrixf(proj);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glRotatef(-(player_.pitch + walkBobPitchOffset_ + breathPitchOffset_) * 57.2958f, 1.0f, 0.0f, 0.0f);
+    glRotatef(-(player_.yaw + walkBobYawOffset_) * 57.2958f, 0.0f, 1.0f, 0.0f);
+    glTranslatef(-player_.position.x, -(player_.position.y + currentEyeHeight() + walkBobYOffset_ + breathYOffset_),
+                 -player_.position.z);
+
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+
+    const Vec3 up{0.0f, 1.0f, 0.0f};
+    const Vec3 bodyForward{-std::sin(player_.yaw), 0.0f, -std::cos(player_.yaw)};
+    const Vec3 bodyRight = normalize(cross(bodyForward, up));
+    const Vec3 pelvis{player_.position.x, player_.position.y + 0.63f + breathBodyYOffset_, player_.position.z};
+
+    const float walkIntensity = std::clamp(localMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+    const Vec3 gaitDir = normalize(localFootDir_); // step travel direction
+    const Vec3 stepTravelDir = gaitDir;
+    Vec3 footFacingDir = normalize(localLegFacingDir_);
+    if (length(footFacingDir) < 1e-4f) {
+        footFacingDir = bodyForward;
+    }
+    Vec3 footRightBasis = normalize(cross(footFacingDir, up));
+    if (length(footRightBasis) < 1e-4f) {
+        footRightBasis = bodyRight;
+    }
+    const Vec3 hipRight = bodyRight;
+    const float phase = localLegPhase_;
+    const float stride = 0.08f * walkIntensity;
+    const float liftAmp = 0.030f * walkIntensity;
+    const float facingDot = std::clamp(dot(footFacingDir, bodyForward), -1.0f, 1.0f);
+    const float turnStrength = std::clamp((1.0f - facingDot) / 0.55f, 0.0f, 1.0f);
+    const float startTurnDot = std::cos(kLegTurnStartDegrees * 0.0174532925f);
+    const float turnInPlaceBlend = std::clamp((0.10f - localFrameMoveSpeed_) / 0.10f, 0.0f, 1.0f);
+    const float turnOver = std::clamp((startTurnDot - facingDot) / (startTurnDot - 0.25f), 0.0f, 1.0f);
+    const float turnInPlaceStrength = std::max(turnStrength, turnOver) * turnInPlaceBlend;
+    const float turnDir = (cross(footFacingDir, bodyForward).y >= 0.0f) ? 1.0f : -1.0f;
+    const float hipOffset = 0.045f;
+    const float thighLen = 0.31f;
+    const float shinLen = 0.31f;
+    const float footLen = 0.11f;
+    const float footH = 0.035f;
+    const float baseFootForward = 0.010f;
+    const float footHalfW = 0.022f;
+
+    const float leftSwing = std::sin(phase + 0.0f);
+    const float rightSwing = std::sin(phase + 3.1415926f);
+    const Vec3 leftFootXZ = (pelvis + hipRight * (-hipOffset)) + stepTravelDir * (baseFootForward + leftSwing * stride);
+    const Vec3 rightFootXZ = (pelvis + hipRight * (hipOffset)) + stepTravelDir * (baseFootForward + rightSwing * stride);
+    const float leftGround = sampleSurfaceY(world_, kBlockSize, leftFootXZ.x, leftFootXZ.z, player_.position.y);
+    const float rightGround = sampleSurfaceY(world_, kBlockSize, rightFootXZ.x, rightFootXZ.z, player_.position.y);
+    const float groundDelta = std::clamp(rightGround - leftGround, -0.12f, 0.12f);
+    const float avgGround = 0.5f * (leftGround + rightGround);
+    const float pelvisBaseY = player_.position.y + 0.63f + breathBodyYOffset_;
+    const float pelvisY = std::max(pelvisBaseY - 0.03f, avgGround + (thighLen + shinLen) - 0.02f);
+    const Vec3 pelvisSynced{pelvis.x, pelvisY, pelvis.z};
+
+    auto drawLeg = [&](float sideSign, float phaseOffset) {
+        const float sideHipLift = std::clamp(sideSign * groundDelta * 0.28f, -0.05f, 0.05f);
+        const Vec3 hip = pelvisSynced + hipRight * (hipOffset * sideSign) + up * sideHipLift;
+        const float cycle = std::fmod((phase + phaseOffset) / (2.0f * 3.1415926f), 1.0f);
+        const float normCycle = (cycle < 0.0f) ? (cycle + 1.0f) : cycle;
+        const float stanceRatio = 0.62f;
+        const float liftScale = isGrounded_ ? std::clamp((walkIntensity - 0.06f) / 0.94f, 0.0f, 1.0f) : 1.0f;
+        float footForwardOffset = 0.0f;
+        float lift = 0.0f;
+        if (normCycle < stanceRatio) {
+            const float t = normCycle / stanceRatio;
+            footForwardOffset = (0.45f - 0.90f * t) * stride;
+            lift = 0.0f;
+        } else {
+            const float t = (normCycle - stanceRatio) / (1.0f - stanceRatio);
+            footForwardOffset = (-0.45f + 0.90f * t) * stride;
+            lift = std::sin(t * 3.1415926f) * (liftAmp * 0.85f) * liftScale;
+        }
+        // While turning, add a small pivot-lift so the turn feels stepped, not sliding.
+        const float turnLiftPhase = std::sin(localTurnStepPhase_ + phaseOffset);
+        const float turnLift = std::max(0.0f, turnLiftPhase) * (0.032f * turnInPlaceStrength);
+        lift += turnLift;
+        const Vec3 turnSideOffset = hipRight * (turnDir * 0.030f * turnInPlaceStrength);
+        const Vec3 footXZ = hip + turnSideOffset + stepTravelDir * (baseFootForward + footForwardOffset);
+        const float fallbackY = player_.position.y;
+        const float groundCenter = sampleSurfaceY(world_, kBlockSize, footXZ.x, footXZ.z, fallbackY);
+        const float groundFront = sampleSurfaceY(world_, kBlockSize, footXZ.x + footFacingDir.x * (footLen * 0.5f),
+                                                 footXZ.z + footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundBack = sampleSurfaceY(world_, kBlockSize, footXZ.x - footFacingDir.x * (footLen * 0.5f),
+                                                footXZ.z - footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundRight = sampleSurfaceY(world_, kBlockSize, footXZ.x + footRightBasis.x * footHalfW,
+                                                 footXZ.z + footRightBasis.z * footHalfW, groundCenter);
+        const float groundLeft = sampleSurfaceY(world_, kBlockSize, footXZ.x - footRightBasis.x * footHalfW,
+                                                footXZ.z - footRightBasis.z * footHalfW, groundCenter);
+        const float groundRef = isGrounded_ ? groundCenter : (hip.y - (thighLen + shinLen) + 0.02f);
+        float footY = groundRef + lift;
+        footY = std::clamp(footY, hip.y - (thighLen + shinLen) + 0.005f, hip.y - 0.04f);
+        const Vec3 footSole{footXZ.x, footY, footXZ.z};
+
+        Vec3 kneeBendDir = footFacingDir;
+        kneeBendDir = normalize(kneeBendDir + hipRight * (sideSign * 0.22f));
+        if (length(kneeBendDir) < 1e-4f) {
+            kneeBendDir = footFacingDir;
+        }
+        const float dx = dot(footSole - hip, kneeBendDir);
+        const float dy = footSole.y - hip.y;
+        float dist = std::sqrt(dx * dx + dy * dy);
+        dist = std::clamp(dist, 0.04f, thighLen + shinLen - 0.001f);
+        const float cosA = std::clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2.0f * thighLen * dist),
+                                      -1.0f, 1.0f);
+        const float baseAng = std::atan2(dy, dx);
+        const float kneeAng = baseAng + std::acos(cosA);
+        const Vec3 knee = hip + kneeBendDir * (std::cos(kneeAng) * thighLen) + up * (std::sin(kneeAng) * thighLen);
+
+        glColor3f(0.34f, 0.30f, 0.24f);
+        drawSegmentBox(hip, knee, hipRight, 0.028f, 0.028f); // thigh
+        const float footPitch = std::clamp(std::atan2(groundFront - groundBack, footLen), -0.70f, 0.70f);
+        const float footRoll = std::clamp(std::atan2(groundRight - groundLeft, footHalfW * 2.0f), -0.60f, 0.60f);
+        Vec3 footForward = normalize(footFacingDir + up * std::tan(footPitch));
+        if (length(footForward) < 1e-4f) {
+            footForward = footFacingDir;
+        }
+        Vec3 footRight = normalize(cross(footForward, up));
+        if (length(footRight) < 1e-4f) {
+            footRight = footRightBasis;
+        }
+        Vec3 footUp = normalize(cross(footRight, footForward) + footRight * std::tan(footRoll));
+        footRight = normalize(cross(footForward, footUp));
+        const Vec3 ankle = footSole + footUp * footH;
+        glColor3f(0.28f, 0.25f, 0.20f);
+        drawSegmentBox(knee, ankle, hipRight, 0.024f, 0.024f); // leg
+        glColor3f(0.22f, 0.22f, 0.24f);
+        const Vec3 footCenter = footSole + footUp * (footH * 0.5f) + footForward * (footLen * 0.12f);
+        drawOrientedBox(footCenter, footRight, footUp, footForward, 0.030f, footH * 0.5f, footLen * 0.5f); // foot
+    };
+
+    drawLeg(-1.0f, 0.0f);
+    drawLeg(1.0f, 3.1415926f);
+}
+
 void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     if (!remoteVisible_) {
         return;
@@ -1393,25 +1961,164 @@ void Game::renderRemotePlayer(const Player& camera, int w, int h) const {
     glRotatef(-camera.yaw * 57.2958f, 0.0f, 1.0f, 0.0f);
     glTranslatef(-camera.position.x, -camera.position.y, -camera.position.z);
 
-    const float r = kPlayerRadius;
-    const float y0 = remotePlayer_.position.y;
-    const float y1 = remotePlayer_.position.y + kStandHeight;
-    const float x0 = remotePlayer_.position.x - r;
-    const float x1 = remotePlayer_.position.x + r;
-    const float z0 = remotePlayer_.position.z - r;
-    const float z1 = remotePlayer_.position.z + r;
-
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
-    glColor3f(0.95f, 0.20f, 0.20f);
-    glBegin(GL_QUADS);
-    glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1); // front
-    glVertex3f(x1, y0, z0); glVertex3f(x0, y0, z0); glVertex3f(x0, y1, z0); glVertex3f(x1, y1, z0); // back
-    glVertex3f(x0, y0, z0); glVertex3f(x0, y0, z1); glVertex3f(x0, y1, z1); glVertex3f(x0, y1, z0); // left
-    glVertex3f(x1, y0, z1); glVertex3f(x1, y0, z0); glVertex3f(x1, y1, z0); glVertex3f(x1, y1, z1); // right
-    glVertex3f(x0, y1, z0); glVertex3f(x0, y1, z1); glVertex3f(x1, y1, z1); glVertex3f(x1, y1, z0); // top
-    glVertex3f(x0, y0, z1); glVertex3f(x0, y0, z0); glVertex3f(x1, y0, z0); glVertex3f(x1, y0, z1); // bottom
-    glEnd();
+
+    const Vec3 up{0.0f, 1.0f, 0.0f};
+    const Vec3 bodyForward{-std::sin(remotePlayer_.yaw), 0.0f, -std::cos(remotePlayer_.yaw)};
+    const Vec3 bodyRight = normalize(cross(bodyForward, up));
+
+    const Vec3 remoteFeetBase = hasRemoteTarget_ ? remoteTargetPosition_ : remotePlayer_.position;
+    float renderFeetY = remoteGrounded_ ? remoteAuthoritativeFeetY_ : remoteFeetBase.y;
+
+    float sampledGroundY = renderFeetY;
+    const float sampleRadius = std::max(kPlayerRadius * 0.9f, kBlockSize * 0.9f);
+    const bool hasGroundSample =
+        sampleFootprintGroundY(world_, kBlockSize, remoteFeetBase.x, remoteFeetBase.z, sampleRadius, sampledGroundY);
+    if (hasGroundSample) {
+        const float yToGround = remoteFeetBase.y - sampledGroundY;
+        const bool nearGround = yToGround < (kBlockSize * 2.8f);
+        if (remoteGrounded_ || nearGround) {
+            // Visual lock to terrain unless remote player is clearly airborne.
+            renderFeetY = sampledGroundY;
+        }
+    }
+
+    Vec3 renderPos = remotePlayer_.position;
+    if (hasRemoteTarget_) {
+        // Use latest network horizontal position so body and sampled ground stay consistent.
+        renderPos.x = remoteTargetPosition_.x;
+        renderPos.z = remoteTargetPosition_.z;
+    }
+    renderPos.y = renderFeetY;
+
+    const float hipWidth = 0.045f;
+    const float hipY = renderPos.y + 0.63f + remoteBreathBodyYOffset_;
+    const float thighLen = 0.31f;
+    const float shinLen = 0.31f;
+    const float footLen = 0.11f;
+    const float footH = 0.035f;
+    const float walkIntensity = std::clamp(remoteMoveSpeed_ / std::max(0.001f, kMoveSpeed), 0.0f, 1.0f);
+    const Vec3 gaitDir = normalize(remoteFootDir_);
+    const Vec3 stepTravelDir = gaitDir;
+    Vec3 footFacingDir = normalize(remoteLegFacingDir_);
+    if (length(footFacingDir) < 1e-4f) {
+        footFacingDir = bodyForward;
+    }
+    Vec3 footRightBasis = normalize(cross(footFacingDir, up));
+    if (length(footRightBasis) < 1e-4f) {
+        footRightBasis = bodyRight;
+    }
+    const Vec3 hipRight = bodyRight;
+    const float phase = remoteLegPhase_;
+    const float stride = 0.08f * walkIntensity;
+    const float liftAmp = 0.030f * walkIntensity;
+    const float facingDot = std::clamp(dot(footFacingDir, bodyForward), -1.0f, 1.0f);
+    const float turnStrength = std::clamp((1.0f - facingDot) / 0.55f, 0.0f, 1.0f);
+    const float startTurnDot = std::cos(kLegTurnStartDegrees * 0.0174532925f);
+    const float turnInPlaceBlend = std::clamp((0.10f - remoteFrameMoveSpeed_) / 0.10f, 0.0f, 1.0f);
+    const float turnOver = std::clamp((startTurnDot - facingDot) / (startTurnDot - 0.25f), 0.0f, 1.0f);
+    const float turnInPlaceStrength = std::max(turnStrength, turnOver) * turnInPlaceBlend;
+    const float turnDir = (cross(footFacingDir, bodyForward).y >= 0.0f) ? 1.0f : -1.0f;
+    const float baseFootForward = 0.010f;
+    const float footHalfW = 0.022f;
+
+    const float leftSwing = std::sin(phase + 0.0f);
+    const float rightSwing = std::sin(phase + 3.1415926f);
+    const Vec3 pelvisBase{renderPos.x, hipY, renderPos.z};
+    const Vec3 leftFootXZ = (pelvisBase + hipRight * (-hipWidth)) + stepTravelDir * (baseFootForward + leftSwing * stride);
+    const Vec3 rightFootXZ = (pelvisBase + hipRight * (hipWidth)) + stepTravelDir * (baseFootForward + rightSwing * stride);
+    const float leftGround = sampleSurfaceY(world_, kBlockSize, leftFootXZ.x, leftFootXZ.z, renderFeetY);
+    const float rightGround = sampleSurfaceY(world_, kBlockSize, rightFootXZ.x, rightFootXZ.z, renderFeetY);
+    const float groundDelta = std::clamp(rightGround - leftGround, -0.12f, 0.12f);
+    const float avgGround = 0.5f * (leftGround + rightGround);
+    const float pelvisY = std::max(hipY - 0.03f, avgGround + (thighLen + shinLen) - 0.02f);
+    const Vec3 pelvisSynced{renderPos.x, pelvisY, renderPos.z};
+
+    auto solveLeg = [&](float sideSign, float phaseOffset, float rCol, float gCol, float bCol) {
+        const float sideHipLift = std::clamp(sideSign * groundDelta * 0.28f, -0.05f, 0.05f);
+        const Vec3 hip = pelvisSynced + hipRight * (hipWidth * sideSign) + up * sideHipLift;
+        const float cycle = std::fmod((phase + phaseOffset) / (2.0f * 3.1415926f), 1.0f);
+        const float normCycle = (cycle < 0.0f) ? (cycle + 1.0f) : cycle;
+        const float stanceRatio = 0.62f;
+        const float liftScale = remoteGrounded_ ? std::clamp((walkIntensity - 0.06f) / 0.94f, 0.0f, 1.0f) : 1.0f;
+        float footForwardOffset = 0.0f;
+        float lift = 0.0f;
+        if (normCycle < stanceRatio) {
+            const float t = normCycle / stanceRatio;
+            footForwardOffset = (0.45f - 0.90f * t) * stride;
+            lift = 0.0f;
+        } else {
+            const float t = (normCycle - stanceRatio) / (1.0f - stanceRatio);
+            footForwardOffset = (-0.45f + 0.90f * t) * stride;
+            lift = std::sin(t * 3.1415926f) * (liftAmp * 0.85f) * liftScale;
+        }
+        const float turnLiftPhase = std::sin(remoteTurnStepPhase_ + phaseOffset);
+        const float turnLift = std::max(0.0f, turnLiftPhase) * (0.032f * turnInPlaceStrength);
+        lift += turnLift;
+        const Vec3 turnSideOffset = hipRight * (turnDir * 0.030f * turnInPlaceStrength);
+        const Vec3 footXZ = hip + turnSideOffset + stepTravelDir * (baseFootForward + footForwardOffset);
+        const float fallbackY = renderFeetY;
+        const float groundCenter = sampleSurfaceY(world_, kBlockSize, footXZ.x, footXZ.z, fallbackY);
+        const float groundFront = sampleSurfaceY(world_, kBlockSize, footXZ.x + footFacingDir.x * (footLen * 0.5f),
+                                                 footXZ.z + footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundBack = sampleSurfaceY(world_, kBlockSize, footXZ.x - footFacingDir.x * (footLen * 0.5f),
+                                                footXZ.z - footFacingDir.z * (footLen * 0.5f), groundCenter);
+        const float groundRight = sampleSurfaceY(world_, kBlockSize, footXZ.x + footRightBasis.x * footHalfW,
+                                                 footXZ.z + footRightBasis.z * footHalfW, groundCenter);
+        const float groundLeft = sampleSurfaceY(world_, kBlockSize, footXZ.x - footRightBasis.x * footHalfW,
+                                                footXZ.z - footRightBasis.z * footHalfW, groundCenter);
+        const float groundRef = remoteGrounded_ ? groundCenter : (hip.y - (thighLen + shinLen) + 0.02f);
+        float footY = groundRef + lift;
+        footY = std::clamp(footY, hip.y - (thighLen + shinLen) + 0.005f, hip.y - 0.04f);
+        const Vec3 footSole{footXZ.x, footY, footXZ.z};
+
+        Vec3 kneeBendDir = footFacingDir;
+        kneeBendDir = normalize(kneeBendDir + hipRight * (sideSign * 0.22f));
+        if (length(kneeBendDir) < 1e-4f) {
+            kneeBendDir = footFacingDir;
+        }
+        const float dx = dot(footSole - hip, kneeBendDir);
+        const float dy = footSole.y - hip.y;
+        float dist = std::sqrt(dx * dx + dy * dy);
+        dist = std::clamp(dist, 0.04f, thighLen + shinLen - 0.001f);
+
+        const float cosA = std::clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2.0f * thighLen * dist),
+                                      -1.0f, 1.0f);
+        const float baseAng = std::atan2(dy, dx);
+        const float kneeAng = baseAng + std::acos(cosA);
+        const Vec3 knee = hip + kneeBendDir * (std::cos(kneeAng) * thighLen) + up * (std::sin(kneeAng) * thighLen);
+
+        glColor3f(rCol * 0.85f, gCol * 0.85f, bCol * 0.85f);
+        drawSegmentBox(hip, knee, hipRight, 0.028f, 0.028f); // thigh
+
+        const float footPitch = std::clamp(std::atan2(groundFront - groundBack, footLen), -0.70f, 0.70f);
+        const float footRoll = std::clamp(std::atan2(groundRight - groundLeft, footHalfW * 2.0f), -0.60f, 0.60f);
+        Vec3 footForward = normalize(footFacingDir + up * std::tan(footPitch));
+        if (length(footForward) < 1e-4f) {
+            footForward = footFacingDir;
+        }
+        Vec3 footRight = normalize(cross(footForward, up));
+        if (length(footRight) < 1e-4f) {
+            footRight = footRightBasis;
+        }
+        Vec3 footUp = normalize(cross(footRight, footForward) + footRight * std::tan(footRoll));
+        footRight = normalize(cross(footForward, footUp));
+        const Vec3 ankle = footSole + footUp * footH;
+        glColor3f(rCol, gCol, bCol);
+        drawSegmentBox(knee, ankle, hipRight, 0.024f, 0.024f); // leg
+        const Vec3 footCenter = footSole + footUp * (footH * 0.5f) + footForward * (footLen * 0.12f);
+        glColor3f(rCol * 0.90f, gCol * 0.90f, bCol * 0.90f);
+        drawOrientedBox(footCenter, footRight, footUp, footForward, 0.030f, footH * 0.5f, footLen * 0.5f); // foot
+    };
+
+    // Pelvis/body anchor so leg hitboxes have a clear parent volume.
+    glColor3f(0.82f, 0.24f, 0.24f);
+    drawOrientedBox(Vec3{renderPos.x, renderPos.y + 0.78f + remoteBreathBodyYOffset_, renderPos.z},
+                    bodyRight, up, bodyForward, 0.070f, 0.20f, 0.045f);
+
+    solveLeg(-1.0f, 0.0f, 0.88f, 0.26f, 0.26f);
+    solveLeg(1.0f, 3.1415926f, 0.94f, 0.30f, 0.30f);
 }
 
 void Game::syncMultiplayer() {
@@ -1423,16 +2130,50 @@ void Game::syncMultiplayer() {
     if (!network_.isConnected()) {
         if (SDL_GetTicks() - lastRemoteUpdateTicks_ > 2000) {
             remoteVisible_ = false;
+            remoteGrounded_ = false;
+            remoteAuthoritativeFeetY_ = 0.0f;
+            hasRemoteTarget_ = false;
+            remoteMoveSpeed_ = 0.0f;
+            remoteFrameMoveSpeed_ = 0.0f;
+            remoteMoveDir_ = {0.0f, 0.0f, -1.0f};
+            remoteFootDir_ = {0.0f, 0.0f, -1.0f};
+            remoteLegFacingDir_ = {0.0f, 0.0f, -1.0f};
+            remoteLegPhase_ = 0.0f;
+            remoteTurnStepPhase_ = 0.0f;
+            remoteBreathPhase_ = 1.3f;
+            remoteBreathBodyYOffset_ = 0.0f;
+            hasLastRemotePosition_ = false;
         }
         return;
+    }
+
+    float sendFeetY = player_.position.y;
+    if (isGrounded_) {
+        const float sampleRadius = std::max(kPlayerRadius * 0.9f, kBlockSize * 0.9f);
+        float sampledGroundY = sendFeetY;
+        if (sampleFootprintGroundY(world_, kBlockSize, player_.position.x, player_.position.z, sampleRadius, sampledGroundY)) {
+            sendFeetY = sampledGroundY;
+        }
     }
 
     NetPlayerPacket out{
         player_.position.x,
         player_.position.y,
         player_.position.z,
+        sendFeetY,
         player_.yaw,
         player_.pitch,
+        localMoveSpeed_,
+        localFrameMoveSpeed_,
+        localFootDir_.x,
+        localFootDir_.y,
+        localFootDir_.z,
+        localLegFacingDir_.x,
+        localLegFacingDir_.y,
+        localLegFacingDir_.z,
+        localLegPhase_,
+        localTurnStepPhase_,
+        static_cast<uint8_t>(isGrounded_ ? 1 : 0),
     };
     (void)network_.sendData(&out, sizeof(out));
 
@@ -1443,11 +2184,62 @@ void Game::syncMultiplayer() {
             break;
         }
         if (rc == static_cast<int>(sizeof(in))) {
-            remotePlayer_.position = {in.x, in.y, in.z};
-            remotePlayer_.yaw = in.yaw;
-            remotePlayer_.pitch = in.pitch;
+            const Vec3 newPos{in.x, in.y, in.z};
+            const uint32_t nowTicks = SDL_GetTicks();
+            if (hasLastRemotePosition_ && lastRemoteUpdateTicks_ > 0 && nowTicks > lastRemoteUpdateTicks_) {
+                const float dt = static_cast<float>(nowTicks - lastRemoteUpdateTicks_) / 1000.0f;
+                if (dt > 0.0001f) {
+                    const float dx = newPos.x - lastRemotePosition_.x;
+                    const float dz = newPos.z - lastRemotePosition_.z;
+                    const float speed = std::sqrt(dx * dx + dz * dz) / dt;
+                    remoteFrameMoveSpeed_ = speed;
+                    remoteMoveSpeed_ = remoteMoveSpeed_ * 0.70f + speed * 0.30f;
+                    if (speed > 0.0001f) {
+                        Vec3 dir = normalize(Vec3{dx, 0.0f, dz});
+                        remoteMoveDir_ = normalize(remoteMoveDir_ * 0.65f + dir * 0.35f);
+                    }
+                }
+            }
+            // Authoritative animation sync from sender (first-person side).
+            remoteMoveSpeed_ = std::max(0.0f, in.moveSpeed);
+            remoteFrameMoveSpeed_ = std::max(0.0f, in.frameMoveSpeed);
+            remoteFootDir_ = normalize(Vec3{in.footDirX, in.footDirY, in.footDirZ});
+            if (length(remoteFootDir_) < 1e-4f) {
+                remoteFootDir_ = Vec3{0.0f, 0.0f, -1.0f};
+            }
+            remoteLegFacingDir_ = normalize(Vec3{in.legFacingX, in.legFacingY, in.legFacingZ});
+            if (length(remoteLegFacingDir_) < 1e-4f) {
+                remoteLegFacingDir_ = Vec3{0.0f, 0.0f, -1.0f};
+            }
+            remoteLegPhase_ = in.legPhase;
+            while (remoteLegPhase_ > 6.2831853f) {
+                remoteLegPhase_ -= 6.2831853f;
+            }
+            while (remoteLegPhase_ < 0.0f) {
+                remoteLegPhase_ += 6.2831853f;
+            }
+            remoteTurnStepPhase_ = in.turnStepPhase;
+            while (remoteTurnStepPhase_ > 6.2831853f) {
+                remoteTurnStepPhase_ -= 6.2831853f;
+            }
+            while (remoteTurnStepPhase_ < 0.0f) {
+                remoteTurnStepPhase_ += 6.2831853f;
+            }
+            lastRemotePosition_ = newPos;
+            hasLastRemotePosition_ = true;
+            remoteTargetPosition_ = newPos;
+            remoteAuthoritativeFeetY_ = in.feetY;
+            remoteTargetYaw_ = in.yaw;
+            remoteTargetPitch_ = in.pitch;
+            remoteGrounded_ = (in.grounded != 0);
+            if (!hasRemoteTarget_) {
+                remotePlayer_.position = newPos;
+                remotePlayer_.yaw = in.yaw;
+                remotePlayer_.pitch = in.pitch;
+            }
+            hasRemoteTarget_ = true;
             remoteVisible_ = true;
-            lastRemoteUpdateTicks_ = SDL_GetTicks();
+            lastRemoteUpdateTicks_ = nowTicks;
         }
     }
 }
