@@ -44,7 +44,7 @@ constexpr float kMaxFallSpeed = 3.8f;
 constexpr float kLegTurnStartDegrees = 28.0f;
 constexpr float kLegTurnAlignSpeed = 6.0f;
 constexpr float kBreathBaseRateHz = 0.85f;
-constexpr int kMaxClimbSliderVoxels = 8;
+constexpr int kClimbStepVoxels = 6;
 constexpr uint16_t kLocalPort = 25565;
 
 struct NetPlayerPacket {
@@ -618,19 +618,10 @@ void Game::processInput(float dt) {
             const float t = static_cast<float>(renderDistanceChunks_ - 1) / 63.0f;
             const float knobX = sliderX + t * sliderW;
             const Button knob{knobX - 9.0f, sliderY - 6.0f, 18.0f, 24.0f, ""};
-            const float climbSliderY = h * 0.5f + 34.0f;
-            const float climbT = static_cast<float>(climbStepVoxels_ - 1) /
-                                 static_cast<float>(kMaxClimbSliderVoxels - 1);
-            const float climbKnobX = sliderX + climbT * sliderW;
-            const Button climbKnob{climbKnobX - 9.0f, climbSliderY - 6.0f, 18.0f, 24.0f, ""};
             const bool overSliderTrack = static_cast<float>(mx) >= sliderX - 8.0f &&
                                          static_cast<float>(mx) <= sliderX + sliderW + 8.0f &&
                                          static_cast<float>(my) >= sliderY - 12.0f &&
                                          static_cast<float>(my) <= sliderY + sliderH + 12.0f;
-            const bool overClimbTrack = static_cast<float>(mx) >= sliderX - 8.0f &&
-                                        static_cast<float>(mx) <= sliderX + sliderW + 8.0f &&
-                                        static_cast<float>(my) >= climbSliderY - 12.0f &&
-                                        static_cast<float>(my) <= climbSliderY + sliderH + 12.0f;
             if (leftDown && (draggingRenderDistanceSlider_ || overSliderTrack || isPointInButton(mx, my, knob))) {
                 draggingRenderDistanceSlider_ = true;
                 const float local = std::clamp((static_cast<float>(mx) - sliderX) / sliderW, 0.0f, 1.0f);
@@ -640,17 +631,8 @@ void Game::processInput(float dt) {
                     applyRenderDistanceSetting();
                 }
             }
-            if (leftDown &&
-                (draggingClimbStrengthSlider_ || overClimbTrack || isPointInButton(mx, my, climbKnob))) {
-                draggingClimbStrengthSlider_ = true;
-                const float local = std::clamp((static_cast<float>(mx) - sliderX) / sliderW, 0.0f, 1.0f);
-                climbStepVoxels_ = std::clamp(
-                    static_cast<int>(std::lround(1.0f + local * static_cast<float>(kMaxClimbSliderVoxels - 1))),
-                    1, kMaxClimbSliderVoxels);
-            }
             if (!leftDown) {
                 draggingRenderDistanceSlider_ = false;
-                draggingClimbStrengthSlider_ = false;
             }
         }
 
@@ -840,120 +822,232 @@ void Game::processInput(float dt) {
     Vec3 planarMoveDir{0.0f, 0.0f, 0.0f};
     const float speedSq = moveDir.x * moveDir.x + moveDir.z * moveDir.z;
     if (speedSq > 0.0001f) {
-        const Vec3 startPos = player_.position;
         planarMoveDir = normalize(moveDir);
-        const Vec3 velocity = planarMoveDir * (moveSpeed * dt);
-        bool blockedPlanar = false;
+        const float moveDist = moveSpeed * dt;
+        const float maxStepDist = kBlockSize * 0.5f;
+        const int subSteps = std::clamp(static_cast<int>(std::ceil(moveDist / std::max(0.0001f, maxStepDist))), 1, 12);
+        const float stepDt = dt / static_cast<float>(subSteps);
+        const float maxStepUp = kBlockSize * static_cast<float>(kClimbStepVoxels);
+        const float maxRisePerSubstep = kBlockSize * 0.65f;
 
-        Vec3 tryX = player_.position;
-        tryX.x += velocity.x;
-        if (!collidesAt(tryX, playerHeight)) {
-            player_.position.x = tryX.x;
-        } else {
-            blockedPlanar = true;
-            const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
-                                   (isGrounded_ || hasGroundContact(player_.position));
-            if (allowStep) {
-                for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
-                    Vec3 stepX = tryX;
-                    stepX.y += kBlockSize * static_cast<float>(stepVox);
-                    const Vec3 centerBelowX{stepX.x, stepX.y - (kBlockSize * 0.20f), stepX.z};
-                    const bool hasStepSupportX = hasGroundContact(stepX) || isSolidAtWorld(centerBelowX);
-                    if (!collidesAt(stepX, playerHeight) && hasStepSupportX) {
-                        player_.position = stepX;
-                        verticalVelocity_ = 0.0f;
-                        isGrounded_ = true;
-                        break;
+        auto sampleStepTargetY = [&](const Vec3& base, const Vec3& dir, float& outTargetY) -> bool {
+            const float invBlockSize = 1.0f / kBlockSize;
+            const float sampleRadius = std::max(kBlockSize * 0.9f, kPlayerRadius * 0.75f);
+            const std::array<float, 4> forwardScales{0.6f, 1.2f, 2.0f, 2.8f};
+            float best = -1.0f;
+
+            for (float f : forwardScales) {
+                const Vec3 center = base + dir * (kPlayerRadius + f * kBlockSize);
+                const std::array<Vec3, 5> samples{
+                    center,
+                    Vec3{center.x - sampleRadius, center.y, center.z - sampleRadius},
+                    Vec3{center.x + sampleRadius, center.y, center.z - sampleRadius},
+                    Vec3{center.x - sampleRadius, center.y, center.z + sampleRadius},
+                    Vec3{center.x + sampleRadius, center.y, center.z + sampleRadius},
+                };
+                for (const Vec3& s : samples) {
+                    const int vx = static_cast<int>(std::floor(s.x * invBlockSize));
+                    const int vz = static_cast<int>(std::floor(s.z * invBlockSize));
+                    if (!world_.hasChunkDataAt(vx, vz)) {
+                        continue;
+                    }
+                    const int top = world_.solidColumnTop(vx, vz);
+                    if (top < 0) {
+                        continue;
+                    }
+                    const float targetY = static_cast<float>(top + 1) * kBlockSize;
+                    if (targetY <= base.y + 0.0005f || targetY > base.y + maxStepUp) {
+                        continue;
+                    }
+                    if (best < 0.0f || targetY < best) {
+                        best = targetY;
                     }
                 }
             }
-        }
 
-        Vec3 tryZ = player_.position;
-        tryZ.z += velocity.z;
-        if (!collidesAt(tryZ, playerHeight)) {
-            player_.position.z = tryZ.z;
-        } else {
-            blockedPlanar = true;
-            const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
-                                   (isGrounded_ || hasGroundContact(player_.position));
-            if (allowStep) {
-                for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
-                    Vec3 stepZ = tryZ;
-                    stepZ.y += kBlockSize * static_cast<float>(stepVox);
-                    const Vec3 centerBelowZ{stepZ.x, stepZ.y - (kBlockSize * 0.20f), stepZ.z};
-                    const bool hasStepSupportZ = hasGroundContact(stepZ) || isSolidAtWorld(centerBelowZ);
-                    if (!collidesAt(stepZ, playerHeight) && hasStepSupportZ) {
-                        player_.position = stepZ;
-                        verticalVelocity_ = 0.0f;
-                        isGrounded_ = true;
-                        break;
-                    }
-                }
+            if (best < 0.0f) {
+                return false;
             }
-        }
+            outTargetY = best;
+            return true;
+        };
 
-        // If axis-by-axis resolution still blocks us (common at voxel corners/diagonals),
-        // try a combined planar step-up toward the intended destination.
-        if (blockedPlanar) {
-            Vec3 tryXZ = player_.position;
-            tryXZ.x += velocity.x;
-            tryXZ.z += velocity.z;
-            if (!collidesAt(tryXZ, playerHeight)) {
-                player_.position = tryXZ;
+        for (int stepIndex = 0; stepIndex < subSteps; ++stepIndex) {
+            const Vec3 startPos = player_.position;
+            const Vec3 velocity = planarMoveDir * (moveSpeed * stepDt);
+            bool blockedPlanar = false;
+            bool steppedUp = false;
+            bool steppedUpFinal = false;
+
+            Vec3 tryX = player_.position;
+            tryX.x += velocity.x;
+            if (!collidesAt(tryX, playerHeight)) {
+                player_.position.x = tryX.x;
             } else {
+                blockedPlanar = true;
                 const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
-                                       (isGrounded_ || hasGroundContact(player_.position));
+                                       (isGrounded_ || hasGroundContact(player_.position)) &&
+                                       climbCooldownTimer_ <= 0.0f;
                 if (allowStep) {
-                    for (int stepVox = 1; stepVox <= climbStepVoxels_; ++stepVox) {
-                        Vec3 stepXZ = tryXZ;
-                        stepXZ.y += kBlockSize * static_cast<float>(stepVox);
-                        const Vec3 centerBelow{stepXZ.x, stepXZ.y - (kBlockSize * 0.20f), stepXZ.z};
-                        const bool hasStepSupport = hasGroundContact(stepXZ) || isSolidAtWorld(centerBelow);
-                        if (!collidesAt(stepXZ, playerHeight) && hasStepSupport) {
-                            player_.position = stepXZ;
+                    float targetY = 0.0f;
+                    Vec3 dir{velocity.x, 0.0f, 0.0f};
+                    const float dirLenSq = dir.x * dir.x + dir.z * dir.z;
+                    if (dirLenSq > 1e-8f && sampleStepTargetY(player_.position, normalize(dir), targetY)) {
+                        const float remaining = targetY - player_.position.y;
+                        const float rise = std::min(remaining, maxRisePerSubstep);
+                        Vec3 raised = player_.position;
+                        raised.y += rise;
+                        if (!collidesAt(raised, playerHeight)) {
+                            player_.position = raised;
                             verticalVelocity_ = 0.0f;
                             isGrounded_ = true;
-                            break;
+                            steppedUp = true;
+                            if (remaining <= maxRisePerSubstep + 0.0001f) {
+                                climbCooldownTimer_ = climbCooldownSeconds_;
+                                Vec3 nudge = player_.position + planarMoveDir * (kBlockSize * 0.05f);
+                                if (!collidesAt(nudge, playerHeight)) {
+                                    player_.position = nudge;
+                                }
+                                steppedUpFinal = true;
+                            }
                         }
                     }
                 }
             }
-        }
+            if (steppedUpFinal) {
+                if (!collidesAt(player_.position, playerHeight)) {
+                    lastSafePosition_ = player_.position;
+                    hasLastSafePosition_ = true;
+                }
+                break;
+            }
 
-        const Vec3 deltaAfterMove = player_.position - startPos;
-        const float movedDistSq = deltaAfterMove.x * deltaAfterMove.x + deltaAfterMove.z * deltaAfterMove.z;
-        if (blockedPlanar && movedDistSq < 1e-6f) {
-            const Vec3 planarRight{-planarMoveDir.z, 0.0f, planarMoveDir.x};
-            const float sideProbe = kPlayerRadius * 0.70f;
-            const float fwdProbe = std::max(kBlockSize * 0.45f, std::sqrt(speedSq) * dt * 0.9f);
-            const float upProbe = kBlockSize * 0.80f;
-            const std::array<Vec3, 8> escapeOffsets{
-                planarMoveDir * fwdProbe + planarRight * sideProbe,
-                planarMoveDir * fwdProbe - planarRight * sideProbe,
-                planarRight * sideProbe,
-                planarRight * -sideProbe,
-                planarMoveDir * fwdProbe + Vec3{0.0f, upProbe, 0.0f},
-                planarMoveDir * fwdProbe + planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
-                planarMoveDir * fwdProbe - planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
-                Vec3{0.0f, upProbe, 0.0f},
-            };
-            for (const Vec3& off : escapeOffsets) {
-                const Vec3 candidate = startPos + off;
-                if (!collidesAt(candidate, playerHeight)) {
-                    player_.position = candidate;
-                    if (off.y > 0.0f) {
-                        verticalVelocity_ = 0.0f;
-                        isGrounded_ = true;
+            Vec3 tryZ = player_.position;
+            tryZ.z += velocity.z;
+            if (!collidesAt(tryZ, playerHeight)) {
+                player_.position.z = tryZ.z;
+            } else {
+                blockedPlanar = true;
+                const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
+                                       (isGrounded_ || hasGroundContact(player_.position)) &&
+                                       climbCooldownTimer_ <= 0.0f;
+                if (allowStep) {
+                    float targetY = 0.0f;
+                    Vec3 dir{0.0f, 0.0f, velocity.z};
+                    const float dirLenSq = dir.x * dir.x + dir.z * dir.z;
+                    if (dirLenSq > 1e-8f && sampleStepTargetY(player_.position, normalize(dir), targetY)) {
+                        const float remaining = targetY - player_.position.y;
+                        const float rise = std::min(remaining, maxRisePerSubstep);
+                        Vec3 raised = player_.position;
+                        raised.y += rise;
+                        if (!collidesAt(raised, playerHeight)) {
+                            player_.position = raised;
+                            verticalVelocity_ = 0.0f;
+                            isGrounded_ = true;
+                            steppedUp = true;
+                            if (remaining <= maxRisePerSubstep + 0.0001f) {
+                                climbCooldownTimer_ = climbCooldownSeconds_;
+                                Vec3 nudge = player_.position + planarMoveDir * (kBlockSize * 0.05f);
+                                if (!collidesAt(nudge, playerHeight)) {
+                                    player_.position = nudge;
+                                }
+                                steppedUpFinal = true;
+                            }
+                        }
                     }
-                    break;
                 }
             }
-        }
+            if (steppedUpFinal) {
+                if (!collidesAt(player_.position, playerHeight)) {
+                    lastSafePosition_ = player_.position;
+                    hasLastSafePosition_ = true;
+                }
+                break;
+            }
 
-        if (!collidesAt(player_.position, playerHeight)) {
-            lastSafePosition_ = player_.position;
-            hasLastSafePosition_ = true;
+            // If axis-by-axis resolution still blocks us (common at voxel corners/diagonals),
+            // try a combined planar step-up toward the intended destination.
+            if (blockedPlanar) {
+                Vec3 tryXZ = player_.position;
+                tryXZ.x += velocity.x;
+                tryXZ.z += velocity.z;
+                if (!collidesAt(tryXZ, playerHeight)) {
+                    player_.position = tryXZ;
+                } else {
+                    const bool allowStep = verticalVelocity_ <= (kJumpSpeed * 0.25f) &&
+                                           (isGrounded_ || hasGroundContact(player_.position)) &&
+                                           climbCooldownTimer_ <= 0.0f;
+                    if (allowStep) {
+                        float targetY = 0.0f;
+                        const float dirLenSq = planarMoveDir.x * planarMoveDir.x + planarMoveDir.z * planarMoveDir.z;
+                        if (dirLenSq > 1e-8f && sampleStepTargetY(player_.position, planarMoveDir, targetY)) {
+                            const float remaining = targetY - player_.position.y;
+                            const float rise = std::min(remaining, maxRisePerSubstep);
+                            Vec3 raised = player_.position;
+                            raised.y += rise;
+                            if (!collidesAt(raised, playerHeight)) {
+                                player_.position = raised;
+                                verticalVelocity_ = 0.0f;
+                                isGrounded_ = true;
+                                steppedUp = true;
+                                if (remaining <= maxRisePerSubstep + 0.0001f) {
+                                    climbCooldownTimer_ = climbCooldownSeconds_;
+                                    Vec3 nudge = player_.position + planarMoveDir * (kBlockSize * 0.05f);
+                                    if (!collidesAt(nudge, playerHeight)) {
+                                        player_.position = nudge;
+                                    }
+                                    steppedUpFinal = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (steppedUpFinal) {
+                if (!collidesAt(player_.position, playerHeight)) {
+                    lastSafePosition_ = player_.position;
+                    hasLastSafePosition_ = true;
+                }
+                break;
+            }
+
+            const Vec3 deltaAfterMove = player_.position - startPos;
+            const float movedDistSq = deltaAfterMove.x * deltaAfterMove.x + deltaAfterMove.z * deltaAfterMove.z;
+            if (blockedPlanar && movedDistSq < 1e-6f) {
+                const Vec3 planarRight{-planarMoveDir.z, 0.0f, planarMoveDir.x};
+                const float sideProbe = kPlayerRadius * 0.70f;
+                const float fwdProbe = std::max(kBlockSize * 0.45f, std::sqrt(speedSq) * stepDt * 0.9f);
+                const float upProbe = kBlockSize * 0.80f;
+                const std::array<Vec3, 8> escapeOffsets{
+                    planarMoveDir * fwdProbe + planarRight * sideProbe,
+                    planarMoveDir * fwdProbe - planarRight * sideProbe,
+                    planarRight * sideProbe,
+                    planarRight * -sideProbe,
+                    planarMoveDir * fwdProbe + Vec3{0.0f, upProbe, 0.0f},
+                    planarMoveDir * fwdProbe + planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
+                    planarMoveDir * fwdProbe - planarRight * sideProbe + Vec3{0.0f, upProbe, 0.0f},
+                    Vec3{0.0f, upProbe, 0.0f},
+                };
+                for (const Vec3& off : escapeOffsets) {
+                    const Vec3 candidate = startPos + off;
+                    if (!collidesAt(candidate, playerHeight)) {
+                        player_.position = candidate;
+                        if (off.y > 0.0f) {
+                            verticalVelocity_ = 0.0f;
+                            isGrounded_ = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (!collidesAt(player_.position, playerHeight)) {
+                lastSafePosition_ = player_.position;
+                hasLastSafePosition_ = true;
+            }
+            if (steppedUp) {
+                break;
+            }
         }
     }
 
@@ -971,7 +1065,7 @@ void Game::processInput(float dt) {
                  player_.position.z + planarMoveDir.z * probeForward},
         };
 
-        const float maxStepUp = kBlockSize * static_cast<float>(climbStepVoxels_);
+        const float maxStepUp = kBlockSize * static_cast<float>(kClimbStepVoxels);
         for (const Vec3& center : centers) {
             const std::array<Vec3, 5> samples{
                 Vec3{center.x, center.y, center.z},
@@ -1014,44 +1108,9 @@ void Game::processInput(float dt) {
 
     // Ground adaptation: step down small drops, but fall on bigger ledges.
     if (!noclipEnabled_ && verticalVelocity_ <= 0.0f && (isGrounded_ || hasGroundContact(player_.position))) {
-        const float invBlockSize = 1.0f / kBlockSize;
-        const float sampleRadius = std::max(0.0f, kPlayerRadius - (kBlockSize * 0.25f));
-        const int centerVx = static_cast<int>(std::floor(player_.position.x * invBlockSize));
-        const int centerVz = static_cast<int>(std::floor(player_.position.z * invBlockSize));
-        float centerGroundY = -1000000.0f;
-        if (world_.hasChunkDataAt(centerVx, centerVz)) {
-            const int centerTop = world_.solidColumnTop(centerVx, centerVz);
-            if (centerTop >= 0) {
-                centerGroundY = static_cast<float>(centerTop + 1) * kBlockSize;
-            }
-        }
-        const std::array<Vec3, 5> samples{
-            Vec3{player_.position.x, player_.position.y, player_.position.z},
-            Vec3{player_.position.x - sampleRadius, player_.position.y, player_.position.z - sampleRadius},
-            Vec3{player_.position.x + sampleRadius, player_.position.y, player_.position.z - sampleRadius},
-            Vec3{player_.position.x - sampleRadius, player_.position.y, player_.position.z + sampleRadius},
-            Vec3{player_.position.x + sampleRadius, player_.position.y, player_.position.z + sampleRadius},
-        };
-
-        float bestGroundY = -1000000.0f;
-        for (const Vec3& s : samples) {
-            const int vx = static_cast<int>(std::floor(s.x * invBlockSize));
-            const int vz = static_cast<int>(std::floor(s.z * invBlockSize));
-            if (!world_.hasChunkDataAt(vx, vz)) {
-                continue;
-            }
-            const int top = world_.solidColumnTop(vx, vz);
-            if (top < 0) {
-                continue;
-            }
-            const float groundY = static_cast<float>(top + 1) * kBlockSize;
-            if (groundY > bestGroundY) {
-                bestGroundY = groundY;
-            }
-        }
-
-        if (bestGroundY > -999999.0f || centerGroundY > -999999.0f) {
-            const float targetGroundY = (centerGroundY > -999999.0f) ? centerGroundY : bestGroundY;
+        const float sampleRadius = std::max(kPlayerRadius * 0.9f, kBlockSize * 0.9f);
+        float targetGroundY = player_.position.y;
+        if (sampleFootprintGroundY(world_, kBlockSize, player_.position.x, player_.position.z, sampleRadius, targetGroundY)) {
             const float drop = player_.position.y - targetGroundY;
             const float maxStepDown = kBlockSize * 1.25f;   // follow small 1-voxel downs
             const float forceFallDrop = kBlockSize * 2.2f;  // larger drops must fall
@@ -1287,21 +1346,16 @@ void Game::update(float dt) {
 
     // Keep capsule feet aligned to terrain when we're effectively grounded.
     if (isGrounded_ && verticalVelocity_ <= 0.0f) {
-        const float invBlockSize = 1.0f / kBlockSize;
-        const int vx = static_cast<int>(std::floor(player_.position.x * invBlockSize));
-        const int vz = static_cast<int>(std::floor(player_.position.z * invBlockSize));
-        if (world_.hasChunkDataAt(vx, vz)) {
-            const int top = world_.solidColumnTop(vx, vz);
-            if (top >= 0) {
-                const float groundY = static_cast<float>(top + 1) * kBlockSize;
-                const float dy = player_.position.y - groundY;
-                if (dy > 0.0005f && dy < (kBlockSize * 2.2f)) {
-                    Vec3 snapped = player_.position;
-                    snapped.y = groundY;
-                    if (!collidesAt(snapped, playerHeight)) {
-                        player_.position = snapped;
-                        verticalVelocity_ = 0.0f;
-                    }
+        const float sampleRadius = std::max(kPlayerRadius * 0.9f, kBlockSize * 0.9f);
+        float sampledGroundY = player_.position.y;
+        if (sampleFootprintGroundY(world_, kBlockSize, player_.position.x, player_.position.z, sampleRadius, sampledGroundY)) {
+            const float dy = player_.position.y - sampledGroundY;
+            if (dy > 0.0005f && dy < (kBlockSize * 2.2f)) {
+                Vec3 snapped = player_.position;
+                snapped.y = sampledGroundY;
+                if (!collidesAt(snapped, playerHeight)) {
+                    player_.position = snapped;
+                    verticalVelocity_ = 0.0f;
                 }
             }
         }
@@ -1362,6 +1416,7 @@ void Game::update(float dt) {
 
     lastLocalPosition_ = player_.position;
     hasLastLocalPosition_ = true;
+
 }
 
 void Game::updatePerformanceStats(float dt) {
@@ -1633,13 +1688,6 @@ void Game::renderSettingsMenu(int w, int h) {
     const float t = static_cast<float>(renderDistanceChunks_ - 1) / 63.0f;
     const float knobX = sliderX + t * sliderW;
     const Button knob{knobX - 9.0f, sliderY - 6.0f, 18.0f, 24.0f, ""};
-    char climbText[64];
-    std::snprintf(climbText, sizeof(climbText), "CLIMB STRENGTH: %d VOX", climbStepVoxels_);
-    const float climbSliderY = h * 0.5f + 34.0f;
-    const float climbT = static_cast<float>(climbStepVoxels_ - 1) /
-                         static_cast<float>(kMaxClimbSliderVoxels - 1);
-    const float climbKnobX = sliderX + climbT * sliderW;
-    const Button climbKnob{climbKnobX - 9.0f, climbSliderY - 6.0f, 18.0f, 24.0f, ""};
 
     begin2D(w, h);
     drawText2D(w * 0.5f - 160.0f, h * 0.28f, "SETTINGS", 4.0f, 0.92f, 0.95f, 1.0f);
@@ -1666,30 +1714,6 @@ void Game::renderSettingsMenu(int w, int h) {
     glVertex2f(knob.x + knob.w, knob.y);
     glVertex2f(knob.x + knob.w, knob.y + knob.h);
     glVertex2f(knob.x, knob.y + knob.h);
-    glEnd();
-
-    drawText2D(w * 0.5f - 150.0f, h * 0.5f + 18.0f, climbText, 2.1f, 0.90f, 0.94f, 1.0f);
-    glColor3f(0.14f, 0.22f, 0.34f);
-    glBegin(GL_QUADS);
-    glVertex2f(sliderX, climbSliderY);
-    glVertex2f(sliderX + sliderW, climbSliderY);
-    glVertex2f(sliderX + sliderW, climbSliderY + sliderH);
-    glVertex2f(sliderX, climbSliderY + sliderH);
-    glEnd();
-    glColor3f(0.24f, 0.36f, 0.55f);
-    glBegin(GL_QUADS);
-    glVertex2f(sliderX, climbSliderY);
-    glVertex2f(climbKnobX, climbSliderY);
-    glVertex2f(climbKnobX, climbSliderY + sliderH);
-    glVertex2f(sliderX, climbSliderY + sliderH);
-    glEnd();
-    const bool climbKnobHover = draggingClimbStrengthSlider_ || isButtonHovered(climbKnob);
-    glColor3f(climbKnobHover ? 0.92f : 0.80f, climbKnobHover ? 0.96f : 0.88f, 1.00f);
-    glBegin(GL_QUADS);
-    glVertex2f(climbKnob.x, climbKnob.y);
-    glVertex2f(climbKnob.x + climbKnob.w, climbKnob.y);
-    glVertex2f(climbKnob.x + climbKnob.w, climbKnob.y + climbKnob.h);
-    glVertex2f(climbKnob.x, climbKnob.y + climbKnob.h);
     glEnd();
 
     const bool perfHover = isButtonHovered(perf);

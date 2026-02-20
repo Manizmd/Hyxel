@@ -94,9 +94,7 @@ class Game {
     int gpuMemTotalMb_ = -1;
     float renderTimeMsAvg_ = 0.0f;
     bool draggingRenderDistanceSlider_ = false;
-    bool draggingClimbStrengthSlider_ = false;
-    int climbStepVoxels_ = 5;
-    float climbCooldownSeconds_ = 0.035f;
+    float climbCooldownSeconds_ = 0.0f;
     float climbCooldownTimer_ = 0.0f;
     bool leftMouseWasDown_ = false;
     bool remoteVisible_ = false;
